@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -117,20 +116,36 @@ func (s *Store) Close() error { return s.db.Close() }
 // removes group and other permissions from an existing database and its
 // WAL files. SQLite gives new WAL files the permissions of the database.
 func restrictFiles(path string) error {
+	return restrictFilesWith(path, os.Chmod)
+}
+
+func restrictFilesWith(path string, chmod func(string, fs.FileMode) error) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
-		f.Close()
+		if err := f.Close(); err != nil {
+			return err
+		}
 	} else if !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
 		fi, err := os.Stat(p)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		if err != nil {
+			return fmt.Errorf("stat database file %s: %w", p, err)
+		}
 		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-			if err := os.Chmod(p, perm&0o700); err != nil {
-				slog.Warn("cannot make database file private", "file", p, "err", err)
+			if err := chmod(p, perm&0o700); err != nil {
+				return fmt.Errorf("make database file private %s: %w", p, err)
+			}
+			fi, err = os.Stat(p)
+			if err != nil {
+				return fmt.Errorf("verify database file permissions %s: %w", p, err)
+			}
+			if fi.Mode().Perm()&0o077 != 0 {
+				return fmt.Errorf("database file %s remains accessible to group or others", p)
 			}
 		}
 	}

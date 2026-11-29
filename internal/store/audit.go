@@ -39,15 +39,19 @@ type AuditEntry struct {
 func (s *Store) AddAudit(ctx context.Context, e AuditEntry) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		return addAuditTx(ctx, tx, e)
+	})
+}
+
+func addAuditTx(ctx context.Context, tx *sql.Tx, e AuditEntry) error {
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = time.Now()
 	}
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO audit_log(created_at, actor, action, target, remote, source, detail) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			e.CreatedAt.Unix(), truncate(e.Actor, 320), truncate(e.Action, 64), truncate(e.Target, 320),
-			truncate(e.Remote, 64), truncate(e.Source, 16), truncate(e.Detail, 1000))
-		return err
-	})
+	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log(created_at, actor, action, target, remote, source, detail) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		e.CreatedAt.Unix(), truncate(e.Actor, 320), truncate(e.Action, 64), truncate(e.Target, 320),
+		truncate(e.Remote, 64), truncate(e.Source, 16), truncate(e.Detail, 1000))
+	return err
 }
 
 // AuditQuery selects audit log entries.

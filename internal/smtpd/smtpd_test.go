@@ -327,10 +327,21 @@ func TestMXVerdictForRetriesAndVacationReplies(t *testing.T) {
 		"verified.test":          {"v=spf1 ip4:127.0.0.1 -all"},
 		"quarantine.test":        {"v=spf1 -all"},
 		"_dmarc.quarantine.test": {"v=DMARC1; p=quarantine"},
+		"signed.test":            {"v=spf1 -all"},
 	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.res.txt["sel._domainkey.signed.test"] = []string{"v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(pub)}
 	settings := e.alice.Settings
 	settings.Vacation = store.Vacation{Enabled: true, Subject: "Away", Body: "Back next week."}
 	if _, err := e.st.UpdateSettings(ctx, e.alice.ID, settings); err != nil {
+		t.Fatal(err)
+	}
+	var signed bytes.Buffer
+	if err := dkim.Sign(&signed, bytes.NewReader(message("team@signed.test", "alice@example.test", "Signed", "")),
+		&dkim.SignOptions{Domain: "signed.test", Selector: "sel", Signer: priv}); err != nil {
 		t.Fatal(err)
 	}
 	for _, from := range []string{"forged@unverified.test", "carol@verified.test"} {
@@ -338,12 +349,24 @@ func TestMXVerdictForRetriesAndVacationReplies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := transact(e.mx, nil, "victim@signed.test", []string{"alice@example.test"}, signed.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := transact(e.mx, nil, "team@signed.test", []string{"alice@example.test"}, signed.Bytes()); err != nil {
+		t.Fatal(err)
+	}
 	replies, err := e.st.ListQueue(ctx, e.alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(replies) != 1 || len(replies[0].Rcpts) != 1 || replies[0].Rcpts[0].Rcpt != "carol@verified.test" {
-		t.Fatalf("auto-replies: %+v, want one to the SPF-verified sender", replies)
+	gotReplies := map[string]bool{}
+	for _, reply := range replies {
+		if len(reply.Rcpts) == 1 {
+			gotReplies[reply.Rcpts[0].Rcpt] = true
+		}
+	}
+	if len(replies) != 2 || !gotReplies["carol@verified.test"] || !gotReplies["team@signed.test"] || gotReplies["victim@signed.test"] {
+		t.Fatalf("auto-replies: %+v, want only SPF/DKIM-verified senders", replies)
 	}
 
 	small, err := e.st.CreateUser(ctx, store.NewUser{Email: "small@example.test", Password: "correct horse", QuotaBytes: 100})

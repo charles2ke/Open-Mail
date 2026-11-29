@@ -535,6 +535,42 @@ func (s *Store) SetPassword(ctx context.Context, id int64, pw string) error {
 	})
 }
 
+// SetPasswordAndRevokeSessions changes a user's password, revokes their
+// sessions other than keepToken, and records the audit event atomically.
+func (s *Store) SetPasswordAndRevokeSessions(ctx context.Context, id int64, pw, keepToken string, audit func(int64) AuditEntry) (int64, error) {
+	if audit == nil {
+		return 0, errors.New("audit entry is required")
+	}
+	hash, err := HashPassword(pw)
+	if err != nil {
+		return 0, err
+	}
+	var ended int64
+	err = s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
+		res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, hash, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		res, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, id, hashToken(keepToken))
+		if err != nil {
+			return err
+		}
+		ended, err = res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if err := addAuditTx(ctx, tx, audit(ended)); err != nil {
+			return err
+		}
+		emit(Change{Kind: UserChanged, UserID: id})
+		return nil
+	})
+	return ended, err
+}
+
 // UpdateSettings replaces a user's settings.
 func (s *Store) UpdateSettings(ctx context.Context, id int64, st Settings) (Settings, error) {
 	st.Normalize()

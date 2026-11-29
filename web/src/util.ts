@@ -110,6 +110,11 @@ const activeTags = new Set([
   "svg", "math", "audio", "video", "source", "track", "canvas", "dialog",
 ]);
 const urlAttrs = new Set(["href", "src", "background", "action", "formaction", "poster", "cite", "longdesc", "lowsrc", "dynsrc", "xlink:href"]);
+const safeStyleProperties = new Set([
+  "background-color", "color", "font-family", "font-size", "font-style", "font-weight", "text-align",
+  "text-decoration", "vertical-align", "white-space",
+]);
+const editorClasses = new Set(["tm_quote", "tm_signature"]);
 
 function safeURL(value: string): boolean {
   // Browsers ignore control characters and whitespace inside a scheme, as in "java\tscript:".
@@ -127,7 +132,11 @@ function unsafeStyle(css: string): boolean {
     .replace(/\\([0-9a-f]{1,6})\s?|\\([\s\S])/gi, (_, hex?: string, ch?: string) =>
       hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : (ch ?? ""),
     );
-  return /expression\s*\(|javascript:|-moz-binding|behavior\s*:|position\s*:\s*(fixed|absolute|sticky)/i.test(v);
+  if (/expression\s*\(|javascript:|-moz-binding|behavior\s*:/i.test(v)) return true;
+  return v.split(";").map((decl) => decl.trim()).filter(Boolean).some((decl) => {
+    const colon = decl.indexOf(":");
+    return colon < 1 || !safeStyleProperties.has(decl.slice(0, colon).trim().toLowerCase());
+  });
 }
 
 /**
@@ -146,6 +155,12 @@ export function sanitizeEditorHTML(html: string): string {
       }
       for (const attr of Array.from(child.attributes)) {
         const name = attr.name.toLowerCase();
+        if (name === "class") {
+          const classes = [...new Set(attr.value.split(/\s+/).filter((value) => editorClasses.has(value)))];
+          if (classes.length) child.setAttribute("class", classes.join(" "));
+          else child.removeAttribute(attr.name);
+          continue;
+        }
         if (
           name.startsWith("on") ||
           ["srcdoc", "srcset", "ping", "is"].includes(name) ||

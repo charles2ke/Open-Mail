@@ -851,6 +851,44 @@ func TestEventStream(t *testing.T) {
 	}
 }
 
+func TestEventStreamIdleSessionExpires(t *testing.T) {
+	oldPing := ssePing
+	ssePing = 100 * time.Millisecond
+	t.Cleanup(func() { ssePing = oldPing })
+
+	e := newEnv(t, Options{SessionLifetime: time.Hour, SessionIdleTimeout: 65 * time.Second})
+	alice := e.user("alice@example.test", false)
+	c := e.login("alice@example.test")
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	resp := c.stream(ctx, e.srv.URL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("event stream: %d", resp.StatusCode)
+	}
+	r := bufio.NewReader(resp.Body)
+	for range 3 {
+		if _, err := r.ReadString('\n'); err != nil {
+			t.Fatalf("reading stream greeting: %v", err)
+		}
+	}
+	var id string
+	if err := e.st.DB().QueryRow(`SELECT id FROM sessions WHERE user_id = ?`, alice.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.DB().Exec(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, time.Now().Unix()-61, id); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("idle stream did not end with logout: %v", err)
+		}
+		if strings.TrimSpace(line) == "event: logout" {
+			break
+		}
+	}
+}
+
 func TestDraftHTMLIsSanitized(t *testing.T) {
 	e := newEnv(t, Options{})
 	u := e.user("alice@example.test", false)
@@ -1223,6 +1261,54 @@ func TestAuditLog(t *testing.T) {
 	if len(p1.Entries) != 2 || !p1.More || len(p2.Entries) != 2 || !p2.More ||
 		p1.Entries[0].ID != all.Entries[0].ID || p2.Entries[0].ID != all.Entries[2].ID {
 		t.Fatalf("paging: %+v then %+v", p1, p2)
+	}
+}
+
+func TestAdminPasswordResetAuditedBeforeLaterPatchFailure(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.user("admin@example.test", true)
+	alice := e.user("alice@example.test", false)
+	admin := e.login("admin@example.test")
+	other := e.login("alice@example.test")
+
+	path := fmt.Sprintf("/api/admin/users/%d", alice.ID)
+	if code := admin.do("PATCH", path, map[string]any{"password": "new password", "quota_bytes": -1}, nil); code != http.StatusBadRequest {
+		t.Fatalf("PATCH with invalid quota: %d", code)
+	}
+	if code := other.do("GET", "/api/mailboxes", nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("old session survived password reset: %d", code)
+	}
+	if code := e.client().do("POST", "/api/login", map[string]string{"email": alice.Email, "password": "new password"}, nil); code != http.StatusOK {
+		t.Fatalf("new password did not take effect: %d", code)
+	}
+	entries, _, err := e.st.ListAudit(context.Background(), store.AuditQuery{Search: "password reset", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Action != "user.update" || entries[0].Target != alice.Email ||
+		!strings.HasPrefix(entries[0].Detail, "password reset") {
+		t.Fatalf("password reset audit entries: %+v", entries)
+	}
+}
+
+func TestPasswordChangeRollsBackWhenAuditFails(t *testing.T) {
+	e := newEnv(t, Options{})
+	alice := e.user("alice@example.test", false)
+	adminUser := e.user("admin@example.test", true)
+	admin := e.login(adminUser.Email)
+	other := e.login(alice.Email)
+	if _, err := e.st.DB().Exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/admin/users/%d", alice.ID)
+	if code := admin.do("PATCH", path, map[string]any{"password": "new password"}, nil); code != http.StatusInternalServerError {
+		t.Fatalf("PATCH with failing audit: %d", code)
+	}
+	if code := other.do("GET", "/api/mailboxes", nil, nil); code != http.StatusOK {
+		t.Fatalf("existing session revoked despite failed audit transaction: %d", code)
+	}
+	if code := e.client().do("POST", "/api/login", map[string]string{"email": alice.Email, "password": "correct horse"}, nil); code != http.StatusOK {
+		t.Fatalf("password changed despite failed audit transaction: %d", code)
 	}
 }
 

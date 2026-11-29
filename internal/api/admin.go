@@ -312,27 +312,25 @@ func (a *API) adminUpdateUser(w http.ResponseWriter, r *http.Request, c *reqCtx)
 		return err
 	}
 	if req.Password != nil {
-		if err := a.st.SetPassword(ctx, id, *req.Password); err != nil {
+		var auditEntry store.AuditEntry
+		_, err := a.st.SetPasswordAndRevokeSessions(ctx, id, *req.Password, "", func(ended int64) store.AuditEntry {
+			auditEntry = a.auditEntry(r, c.user.Email, "user.update", old.Email, "password reset, "+signedOut(ended))
+			return auditEntry
+		})
+		if err != nil {
 			return err
 		}
-		if _, err := a.st.DeleteUserSessions(ctx, id, ""); err != nil {
-			return err
-		}
+		a.logAudit(auditEntry)
 	}
 	if err := a.st.UpdateUser(ctx, id, store.UserUpdate{DisplayName: req.DisplayName, IsAdmin: req.IsAdmin,
 		Disabled: req.Disabled, QuotaBytes: req.QuotaBytes}); err != nil {
 		return err
 	}
-	if req.Disabled != nil && *req.Disabled {
-		if _, err := a.st.DeleteUserSessions(ctx, id, ""); err != nil {
-			return err
-		}
-	}
 	u, err := a.st.GetUser(ctx, id)
 	if err != nil {
 		return err
 	}
-	if changes := userChanges(old, u, req.Password != nil); changes != "" {
+	if changes := userChanges(old, u, false); changes != "" {
 		a.audit(r, c.user.Email, "user.update", u.Email, changes)
 	}
 	return ok(w, u)

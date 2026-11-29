@@ -271,12 +271,21 @@ func hsts(host string) string {
 // audit records an action taken through the web interface in the audit log
 // and the server log.
 func (a *API) audit(r *http.Request, actor, action, target, detail string) {
-	remote := auth.RemoteIP(a.clientAddr(r))
-	a.log.Info("audit", "action", action, "actor", actor, "target", target, "remote", remote, "detail", detail)
-	if err := a.st.AddAudit(r.Context(), store.AuditEntry{Actor: actor, Action: action, Target: target,
-		Remote: remote, Source: store.SourceWeb, Detail: detail}); err != nil {
+	entry := a.auditEntry(r, actor, action, target, detail)
+	a.logAudit(entry)
+	if err := a.st.AddAudit(r.Context(), entry); err != nil {
 		a.log.Error("audit: recording event", "action", action, "err", err)
 	}
+}
+
+func (a *API) auditEntry(r *http.Request, actor, action, target, detail string) store.AuditEntry {
+	return store.AuditEntry{Actor: actor, Action: action, Target: target, Remote: auth.RemoteIP(a.clientAddr(r)),
+		Source: store.SourceWeb, Detail: detail}
+}
+
+func (a *API) logAudit(entry store.AuditEntry) {
+	a.log.Info("audit", "action", entry.Action, "actor", entry.Actor, "target", entry.Target,
+		"remote", entry.Remote, "detail", entry.Detail)
 }
 
 type httpError struct {

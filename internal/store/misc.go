@@ -379,6 +379,24 @@ func (s *Store) SessionByToken(ctx context.Context, token string, policy Session
 	return &sess, nil
 }
 
+// SessionValidByToken checks a session without recording activity or extending
+// its expiration.
+func (s *Store) SessionValidByToken(ctx context.Context, token string, policy SessionPolicy) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	var created, seen, exp int64
+	err := s.db.QueryRowContext(ctx, `SELECT created_at, last_seen_at, expires_at FROM sessions WHERE id = ?`, hashToken(token)).
+		Scan(&created, &seen, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return policy.valid(time.Now(), created, seen, exp), nil
+}
+
 // SessionInfo describes one of a user's web sessions.
 type SessionInfo struct {
 	ID         string    `json:"id"`

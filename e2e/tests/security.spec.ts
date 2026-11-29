@@ -1,6 +1,6 @@
 import { expect, request, test, type APIRequestContext } from "@playwright/test";
 import { baseURL } from "../env";
-import { admin, createUser, signIn, snap, type Account } from "../helpers";
+import { admin, apiSession, createUser, signIn, snap, type Account } from "../helpers";
 
 const iPhone =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
@@ -52,6 +52,34 @@ test("lists signed-in browsers and signs them out", async ({ page }, testInfo) =
   await expect(rows.filter({ hasText: "This browser" })).toBeVisible();
   await phone.dispose();
   await laptop.dispose();
+});
+
+test("sanitizes draft markup before inserting it in the composer", async ({ page }) => {
+  const { api, csrf } = await apiSession(grace);
+  try {
+    const res = await api.post("/api/drafts", {
+      headers: { "X-CSRF-Token": csrf },
+      data: {
+        subject: "Sanitizer draft",
+        html: '<div class="modal-backdrop modal" style="--p:fixed;position:var(--p);inset:0;z-index:9999;background:white"><div class="tm_quote"><span class="tm_signature">Safe signature</span><strong style="color:red;font-weight:bold">Body</strong></div></div>',
+      },
+    });
+    expect(res.status(), await res.text()).toBe(200);
+  } finally {
+    await api.dispose();
+  }
+
+  await signIn(page, grace);
+  await page.getByRole("navigation", { name: "Mailboxes" }).getByRole("link", { name: "Drafts" }).click();
+  const row = page.locator(".conv-row").filter({ hasText: "Sanitizer draft" });
+  await row.locator(".row-subject").click();
+  const editor = page.locator(".compose-win .editor");
+  await expect.poll(() => editor.evaluate((el) => el.innerHTML)).toContain("Body");
+  await expect(editor.locator(".modal-backdrop, .modal")).toHaveCount(0);
+  await expect(editor.locator(".tm_quote")).toHaveCount(1);
+  await expect(editor.locator(".tm_signature")).toHaveCount(1);
+  await expect(editor.locator("[style]")).toHaveCount(1);
+  await expect(editor.locator("strong")).toHaveAttribute("style", /color:\s*red/);
 });
 
 test("lets an administrator sign a user out and review the audit log", async ({ page }, testInfo) => {

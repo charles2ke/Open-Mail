@@ -97,6 +97,18 @@ func TestUsersAndAuth(t *testing.T) {
 	}
 }
 
+func TestRestrictFilesReturnsChmodError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	if err := os.WriteFile(path, []byte("database"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("chmod failed")
+	err := restrictFilesWith(path, func(string, fs.FileMode) error { return want })
+	if !errors.Is(err, want) {
+		t.Fatalf("restrictFilesWith error = %v, want %v", err, want)
+	}
+}
+
 func TestInsertMessageWithQuotaConcurrent(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

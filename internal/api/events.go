@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const ssePing = 25 * time.Second
+var ssePing = 25 * time.Second
 
 // maxStreamsPerUser bounds the event streams one user can hold open. Each
 // browser tab uses one; a tab over the limit retries every few seconds.
@@ -69,7 +69,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 			return nil
 		case <-ping.C:
 			// End the stream when the session was revoked elsewhere.
-			if _, err := a.st.SessionByToken(r.Context(), c.token, a.sessions); err != nil {
+			if valid, err := a.st.SessionValidByToken(r.Context(), c.token, a.sessions); err != nil || !valid {
 				send("event: logout\ndata: {}\n\n")
 				return nil
 			}

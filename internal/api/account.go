@@ -156,15 +156,15 @@ func (a *API) changePassword(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 		}
 		return err
 	}
-	if err := a.st.SetPassword(ctx, c.user.ID, req.New); err != nil {
-		return err
-	}
-	// Sign out everywhere else.
-	n, err := a.st.DeleteUserSessions(ctx, c.user.ID, c.token)
+	var auditEntry store.AuditEntry
+	_, err := a.st.SetPasswordAndRevokeSessions(ctx, c.user.ID, req.New, c.token, func(ended int64) store.AuditEntry {
+		auditEntry = a.auditEntry(r, c.user.Email, "password.change", c.user.Email, signedOut(ended))
+		return auditEntry
+	})
 	if err != nil {
 		return err
 	}
-	a.audit(r, c.user.Email, "password.change", c.user.Email, signedOut(n))
+	a.logAudit(auditEntry)
 	return ok(w, map[string]bool{"ok": true})
 }
 
