@@ -132,7 +132,7 @@ func (s *session) watchUser(u *store.User) {
 		}
 		s.srv.log.Info("imap: session revoked", "user", u.Email, "remote", s.remote)
 		s.cancel()
-		_ = s.conn.Bye("Session revoked, please log in again")
+		_ = s.conn.NetConn().Close()
 		return
 	}
 }

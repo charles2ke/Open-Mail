@@ -46,6 +46,48 @@ type testEnv struct {
 	user *store.User
 }
 
+type blockingListener struct {
+	net.Listener
+	conns chan *blockingConn
+}
+
+func (l *blockingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	blocked := &blockingConn{
+		Conn:    conn,
+		blocked: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	l.conns <- blocked
+	return blocked, nil
+}
+
+type blockingConn struct {
+	net.Conn
+	blockWrites atomic.Bool
+	blocked     chan struct{}
+	closed      chan struct{}
+	blockOnce   sync.Once
+	closeOnce   sync.Once
+}
+
+func (c *blockingConn) Write(p []byte) (int, error) {
+	if c.blockWrites.Load() {
+		c.blockOnce.Do(func() { close(c.blocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blockingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
 // newTestEnv starts a server allowing plaintext authentication.
 func newTestEnv(t *testing.T, opts Options) *testEnv {
 	t.Helper()
@@ -54,6 +96,10 @@ func newTestEnv(t *testing.T, opts Options) *testEnv {
 }
 
 func startEnv(t *testing.T, opts Options) *testEnv {
+	return startEnvWithListener(t, opts, nil)
+}
+
+func startEnvWithListener(t *testing.T, opts Options, wrapListener func(net.Listener) net.Listener) *testEnv {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
@@ -71,6 +117,9 @@ func startEnv(t *testing.T, opts Options) *testEnv {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if wrapListener != nil {
+		ln = wrapListener(ln)
 	}
 	env.addr = ln.Addr().String()
 	done := make(chan struct{})
@@ -444,6 +493,37 @@ func TestSessionRevokedWhenAccountChanges(t *testing.T) {
 				t.Errorf("other user's session: NOOP: %v", err)
 			}
 		})
+	}
+}
+
+func TestSessionRevocationClosesBlockedWrite(t *testing.T) {
+	var listener *blockingListener
+	env := startEnvWithListener(t, Options{AllowInsecureAuth: true}, func(ln net.Listener) net.Listener {
+		listener = &blockingListener{Listener: ln, conns: make(chan *blockingConn, 1)}
+		return listener
+	})
+	c := env.login(t, nil)
+	mustSelect(t, c, "INBOX", false)
+	env.insert(t, "INBOX", testMessage("bob@example.com", "blocked message", "body"), time.Time{})
+	conn := <-listener.conns
+	conn.blockWrites.Store(true)
+
+	body := &imap.FetchItemBodySection{Peek: true}
+	c.Fetch(imap.SeqSetNum(1), &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{body}})
+	select {
+	case <-conn.blocked:
+	case <-time.After(waitTimeout):
+		t.Fatal("FETCH did not block writing its response")
+	}
+
+	disabled := true
+	if err := env.st.UpdateUser(context.Background(), env.user.ID, store.UserUpdate{Disabled: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-conn.closed:
+	case <-time.After(waitTimeout):
+		t.Fatal("session revocation did not close the blocked connection")
 	}
 }
 
