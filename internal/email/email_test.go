@@ -135,6 +135,31 @@ func TestRenderHTMLKeepsStylesContained(t *testing.T) {
 	}
 }
 
+func TestRenderHTMLDecodesCSSEscapes(t *testing.T) {
+	for _, src := range []string{
+		`<style>p{background:u\72l(https://x.example/t.gif)}</style><p>Hi</p>`,
+		`<style>p{background:\75 \52 \4c (https://x.example/t.gif)}</style><p>Hi</p>`,
+		`<style>@\69mport "https://x.example/a.css";</style><p>Hi</p>`,
+		`<style>@im/**/port "https://x.example/a.css";</style><p>Hi</p>`,
+		`<p style="background:u\000072l('https://x.example/t.gif')">Hi</p>`,
+		`<p style="background:u\5c 72l(https://x.example/t.gif)">Hi</p>`,
+	} {
+		r := RenderHTML(src, SanitizeOptions{})
+		if strings.Contains(r.Document, "url(https://x.example") || strings.Contains(r.Document, `url("https://x.example`) ||
+			strings.Contains(r.Document, "@import") || strings.Contains(r.Document, `\`) {
+			t.Errorf("%s escaped sanitizing:\n%s", src, r.Document)
+		}
+	}
+	doc := RenderHTML(`<p style="position:/**/\66ixed;color:\72 ed">Hi</p>`, SanitizeOptions{}).Document
+	if strings.Contains(doc, "fixed") || !strings.Contains(doc, "color:red") {
+		t.Errorf("style attribute not normalized:\n%s", doc)
+	}
+	if got := decodeCSSEscapes(`a\"b\\c\0\110000 \
+d`); got != "a\"bc\uFFFD\uFFFD\nd" {
+		t.Errorf("decodeCSSEscapes = %q", got)
+	}
+}
+
 func TestQuoteDetection(t *testing.T) {
 	r := RenderHTML(`<div>Thanks!</div><div class="gmail_quote">On Mon, Bob wrote:<blockquote>old</blockquote></div>`, SanitizeOptions{})
 	if !r.HasQuote || !strings.Contains(r.Document, "tm-quote") {

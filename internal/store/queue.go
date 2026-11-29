@@ -21,17 +21,21 @@ const (
 
 // QueueEntry is an outgoing message awaiting delivery.
 type QueueEntry struct {
-	ID         int64        `json:"id"`
-	UserID     int64        `json:"user_id"`
-	MailFrom   string       `json:"mail_from"`
-	MessageID  string       `json:"message_id"`
-	Subject    string       `json:"subject"`
-	SentCopyID int64        `json:"sent_copy_id"`
-	Scheduled  bool         `json:"scheduled"`
-	Size       int64        `json:"size"`
-	Data       []byte       `json:"-"`
-	CreatedAt  time.Time    `json:"created_at"`
-	Rcpts      []*QueueRcpt `json:"recipients"`
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"user_id"`
+	MailFrom   string `json:"mail_from"`
+	MessageID  string `json:"message_id"`
+	Subject    string `json:"subject"`
+	SentCopyID int64  `json:"sent_copy_id"`
+	Scheduled  bool   `json:"scheduled"`
+	// Spam and SenderVerified are the verdict of the inbound checks for
+	// mail from the internet whose local delivery is retried.
+	Spam           bool         `json:"-"`
+	SenderVerified bool         `json:"-"`
+	Size           int64        `json:"size"`
+	Data           []byte       `json:"-"`
+	CreatedAt      time.Time    `json:"created_at"`
+	Rcpts          []*QueueRcpt `json:"recipients"`
 }
 
 // QueueRcpt is the delivery state of one recipient of a QueueEntry.
@@ -65,8 +69,8 @@ func (s *Store) Enqueue(ctx context.Context, e *QueueEntry, rcpts []string, notB
 		if e.UserID > 0 {
 			userID = e.UserID
 		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled)
+		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified)
 		if err != nil {
 			return err
 		}
@@ -108,8 +112,9 @@ func getQueueEntryTx(ctx context.Context, q queryer, id int64, withData bool) (*
 	if withData {
 		dataCol = "data"
 	}
-	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled
-		FROM queue WHERE id = ?`, id).Scan(&e.ID, &userID, &e.MailFrom, &e.MessageID, &e.Subject, &e.SentCopyID, &e.Size, &e.Data, &created, &e.Scheduled)
+	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled, spam, sender_verified
+		FROM queue WHERE id = ?`, id).Scan(&e.ID, &userID, &e.MailFrom, &e.MessageID, &e.Subject, &e.SentCopyID, &e.Size, &e.Data, &created, &e.Scheduled,
+		&e.Spam, &e.SenderVerified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {

@@ -48,6 +48,15 @@ type Options struct {
 	DisableOutbound bool
 	// OutboundPort is the port used for direct-to-MX delivery (25).
 	OutboundPort int
+	// OutboundTLS is the TLS policy for direct-to-MX delivery:
+	// TLSOpportunistic (the default), TLSRequire or TLSVerify.
+	OutboundTLS string
+	// MXTLSConfig overrides the TLS configuration used to verify mail
+	// exchangers with TLSVerify.
+	MXTLSConfig *tls.Config
+	// AllowPrivateMX permits direct-to-MX delivery to loopback, private,
+	// link-local and other non-public addresses.
+	AllowPrivateMX bool
 	// Relay, if set, receives all remote mail.
 	Relay *Relay
 	// RelayTLSConfig overrides the TLS configuration used to verify the relay.
@@ -85,6 +94,9 @@ func New(st *store.Store, opts Options) *Deliverer {
 	}
 	if opts.OutboundPort == 0 {
 		opts.OutboundPort = 25
+	}
+	if opts.OutboundTLS == "" {
+		opts.OutboundTLS = TLSOpportunistic
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 8
@@ -145,6 +157,9 @@ type Inbound struct {
 	MailFrom string
 	// Spam marks the message as suspicious (e.g. failed DMARC).
 	Spam bool
+	// SenderVerified reports that the envelope sender passed SPF or DKIM
+	// (or is a local user), so automatic replies reach the real sender.
+	SenderVerified bool
 }
 
 // DeliverLocal stores a message in the mailbox of u, applying blocked and
@@ -229,7 +244,9 @@ func (d *Deliverer) DeliverLocal(ctx context.Context, u *store.User, in *Inbound
 	if err != nil {
 		return nil, err
 	}
-	if mb.SpecialUse != store.SpecialJunk && mb.SpecialUse != store.SpecialTrash {
+	// Replying to forged senders would send mail with content chosen by
+	// whoever forged them to third parties (backscatter).
+	if in.SenderVerified && mb.SpecialUse != store.SpecialJunk && mb.SpecialUse != store.SpecialTrash {
 		if err := d.maybeVacationReply(ctx, u, p, in.MailFrom); err != nil {
 			d.log.Warn("vacation reply failed", "user", u.Email, "err", err)
 		}

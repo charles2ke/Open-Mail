@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -22,11 +23,11 @@ import (
 	"github.com/charles2ke/TitoMail/internal/delivery"
 	"github.com/charles2ke/TitoMail/internal/events"
 	"github.com/charles2ke/TitoMail/internal/store"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
 	sessionCookie = "tm_session"
-	sessionTTL    = 30 * 24 * time.Hour
 	csrfHeader    = "X-CSRF-Token"
 	maxJSONBytes  = 1 << 20
 )
@@ -39,9 +40,13 @@ type Options struct {
 	// SecureCookies marks the session cookie Secure (HTTPS only).
 	SecureCookies bool
 	// TrustProxy uses X-Forwarded-For to determine the client address.
-	TrustProxy      bool
-	MaxUploadBytes  int64
-	MaxMessageBytes int64
+	TrustProxy bool
+	// SessionLifetime is how long a web sign-in lasts at most (default 30
+	// days). SessionIdleTimeout ends sessions unused for this long; zero
+	// means SessionLifetime.
+	SessionLifetime, SessionIdleTimeout time.Duration
+	MaxUploadBytes                      int64
+	MaxMessageBytes                     int64
 	// SetupToken enables first-run setup when no users exist yet.
 	SetupToken string
 	// TLS reports whether the mail ports offer TLS.
@@ -65,6 +70,13 @@ type API struct {
 	log  *slog.Logger
 	mux  *http.ServeMux
 	now  func() time.Time
+	// sessions limits how long web sessions last.
+	sessions store.SessionPolicy
+
+	// streams counts open event streams per user, up to maxStreams each.
+	streamsMu  sync.Mutex
+	streams    map[int64]int
+	maxStreams int
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -84,8 +96,14 @@ func New(st *store.Store, d *delivery.Deliverer, a *auth.Authenticator, hub *eve
 	if opts.Resolver == nil {
 		opts.Resolver = d.Resolver()
 	}
+	if opts.SessionLifetime <= 0 {
+		opts.SessionLifetime = 30 * 24 * time.Hour
+	}
 	a2 := &API{st: st, d: d, auth: a, hub: hub, opts: opts, log: opts.Logger, mux: http.NewServeMux(), now: time.Now,
-		done: make(chan struct{})}
+		sessions:   store.SessionPolicy{Lifetime: opts.SessionLifetime, IdleTimeout: opts.SessionIdleTimeout},
+		streams:    map[int64]int{},
+		maxStreams: maxStreamsPerUser,
+		done:       make(chan struct{})}
 	a2.routes()
 	return a2
 }
@@ -114,8 +132,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
 		"img-src 'self' data: blob: https: http:; font-src 'self' data: https:; connect-src 'self'; "+
 		"frame-src 'self' about: data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
-	if r.TLS != nil || (a.opts.TrustProxy && r.Header.Get("X-Forwarded-Proto") == "https") {
-		h.Set("Strict-Transport-Security", "max-age=31536000")
+	if a.isHTTPS(r) {
+		h.Set("Strict-Transport-Security", hsts(r.Host))
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		h.Set("Cache-Control", "no-store")
@@ -177,7 +195,7 @@ func (a *API) authenticate(r *http.Request) (*reqCtx, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess, err := a.st.SessionByToken(r.Context(), ck.Value, sessionTTL)
+	sess, err := a.st.SessionByToken(r.Context(), ck.Value, a.sessions)
 	if err != nil {
 		return nil, err
 	}
@@ -192,17 +210,73 @@ func (a *API) authenticate(r *http.Request) (*reqCtx, error) {
 }
 
 // clientAddr returns the address of the client, honoring X-Forwarded-For
-// (the entry added by the closest proxy) when the proxy is trusted.
+// (the entry added by the closest proxy) when the proxy is trusted. A client
+// can send its own X-Forwarded-For lines, so all lines are joined and the
+// last entry, which the proxy appended, is used.
 func (a *API) clientAddr(r *http.Request) string {
 	if a.opts.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			if ip := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(ip) != nil {
-				return ip
+		if xff := lastHeaderEntry(r, "X-Forwarded-For"); xff != "" {
+			if ip := net.ParseIP(xff); ip != nil {
+				return ip.String()
 			}
 		}
 	}
 	return r.RemoteAddr
+}
+
+// lastHeaderEntry returns the last comma-separated entry of all lines of a
+// header field.
+func lastHeaderEntry(r *http.Request, name string) string {
+	v := r.Header.Values(name)
+	if len(v) == 0 {
+		return ""
+	}
+	last := v[len(v)-1]
+	if i := strings.LastIndexByte(last, ','); i >= 0 {
+		last = last[i+1:]
+	}
+	return strings.TrimSpace(last)
+}
+
+// isHTTPS reports whether the browser reached the server over HTTPS, either
+// directly or through a trusted proxy that terminates TLS.
+func (a *API) isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || (a.opts.TrustProxy && strings.EqualFold(lastHeaderEntry(r, "X-Forwarded-Proto"), "https"))
+}
+
+// secureCookies reports whether cookies set in reply to r must be Secure.
+func (a *API) secureCookies(r *http.Request) bool {
+	return a.opts.SecureCookies || a.isHTTPS(r)
+}
+
+// hsts returns the Strict-Transport-Security value for a request. Subdomains
+// are included only when the web interface has its own host name (such as
+// mail.example.com), so that HSTS never extends to unrelated sites under a
+// registered domain.
+func hsts(host string) string {
+	const v = "max-age=31536000"
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if net.ParseIP(host) != nil {
+		return v
+	}
+	if base, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && base != host {
+		return v + "; includeSubDomains"
+	}
+	return v
+}
+
+// audit records an action taken through the web interface in the audit log
+// and the server log.
+func (a *API) audit(r *http.Request, actor, action, target, detail string) {
+	remote := auth.RemoteIP(a.clientAddr(r))
+	a.log.Info("audit", "action", action, "actor", actor, "target", target, "remote", remote, "detail", detail)
+	if err := a.st.AddAudit(r.Context(), store.AuditEntry{Actor: actor, Action: action, Target: target,
+		Remote: remote, Source: store.SourceWeb, Detail: detail}); err != nil {
+		a.log.Error("audit: recording event", "action", action, "err", err)
+	}
 }
 
 type httpError struct {
@@ -342,6 +416,9 @@ func (a *API) routes() {
 	a.handle("PUT /api/settings", a.putSettings)
 	a.handle("PATCH /api/account", a.updateAccount)
 	a.handle("POST /api/account/password", a.changePassword)
+	a.handle("GET /api/account/sessions", a.listSessions)
+	a.handle("DELETE /api/account/sessions", a.revokeOtherSessions)
+	a.handle("DELETE /api/account/sessions/{id}", a.revokeSession)
 	a.handle("GET /api/account/aliases", a.myAliases)
 	a.handle("GET /api/filters", a.listFilters)
 	a.handle("POST /api/filters", a.saveFilter)
@@ -364,12 +441,14 @@ func (a *API) routes() {
 	a.handleAdmin("POST /api/admin/users", a.adminCreateUser)
 	a.handleAdmin("PATCH /api/admin/users/{id}", a.adminUpdateUser)
 	a.handleAdmin("DELETE /api/admin/users/{id}", a.adminDeleteUser)
+	a.handleAdmin("POST /api/admin/users/{id}/signout", a.adminSignOutUser)
 	a.handleAdmin("GET /api/admin/aliases", a.adminAliases)
 	a.handleAdmin("POST /api/admin/aliases", a.adminCreateAlias)
 	a.handleAdmin("DELETE /api/admin/aliases/{id}", a.adminDeleteAlias)
 	a.handleAdmin("GET /api/admin/queue", a.adminQueue)
 	a.handleAdmin("POST /api/admin/queue/{id}/retry", a.adminRetryQueue)
 	a.handleAdmin("DELETE /api/admin/queue/{id}", a.adminDeleteQueue)
+	a.handleAdmin("GET /api/admin/audit", a.adminAudit)
 
 	a.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such API endpoint")
@@ -384,6 +463,29 @@ func (a *API) routes() {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "ok\n")
 	})
+	a.mux.HandleFunc("GET /readyz", a.readyz)
 
 	a.mux.Handle("/", a.static())
+}
+
+// readyz reports whether the server can serve requests: it is not shutting
+// down and its database answers. /healthz only reports that it is running.
+func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	select {
+	case <-a.done:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "shutting down\n")
+		return
+	default:
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := a.st.Ping(ctx); err != nil {
+		a.log.Warn("readiness check failed", "err", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "database unavailable\n")
+		return
+	}
+	_, _ = io.WriteString(w, "ok\n")
 }

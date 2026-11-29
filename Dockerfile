@@ -34,5 +34,8 @@ ENV TITOMAIL_DATA_DIR=/data \
     TITOMAIL_IMAP_ADDR=:143
 VOLUME /data
 EXPOSE 25 80 143 443 465 587 993
+# Healthy once /readyz answers on the HTTP listener (TITOMAIL_HTTP_ADDR).
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/titomail", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/titomail"]
 CMD ["serve"]

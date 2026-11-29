@@ -469,7 +469,7 @@ type UserUpdate struct {
 
 // UpdateUser applies changes to a user.
 func (s *Store) UpdateUser(ctx context.Context, id int64, up UserUpdate) error {
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
 		var sets []string
 		var args []any
 		if up.DisplayName != nil {
@@ -506,6 +506,9 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, up UserUpdate) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
+		if up.Disabled != nil {
+			emit(Change{Kind: UserChanged, UserID: id})
+		}
 		if up.Disabled != nil && *up.Disabled {
 			_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
 		}
@@ -519,7 +522,7 @@ func (s *Store) SetPassword(ctx context.Context, id int64, pw string) error {
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
 		res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, hash, id)
 		if err != nil {
 			return err
@@ -527,6 +530,7 @@ func (s *Store) SetPassword(ctx context.Context, id int64, pw string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
+		emit(Change{Kind: UserChanged, UserID: id})
 		return nil
 	})
 }
@@ -553,7 +557,7 @@ func (s *Store) UpdateSettings(ctx context.Context, id int64, st Settings) (Sett
 
 // DeleteUser removes a user and all of their data.
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE user_id = ?`, id); err != nil {
 			return err
 		}
@@ -564,6 +568,7 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
+		emit(Change{Kind: UserChanged, UserID: id})
 		return nil
 	})
 }
@@ -600,6 +605,24 @@ func (s *Store) Authenticate(ctx context.Context, addr, password string) (*User,
 		return nil, ErrInvalidCredentials
 	}
 	return u, nil
+}
+
+// RecheckUser returns ErrInvalidCredentials when u, as returned by
+// Authenticate, must no longer use the connection it logged in on: the
+// account was deleted or disabled, or its password changed since.
+func (s *Store) RecheckUser(ctx context.Context, u *User) error {
+	var hash string
+	var disabled bool
+	err := s.db.QueryRowContext(ctx, `SELECT password_hash, disabled FROM users WHERE id = ?`, u.ID).Scan(&hash, &disabled)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrInvalidCredentials
+	case err != nil:
+		return err
+	case disabled || hash != u.PasswordHash:
+		return ErrInvalidCredentials
+	}
+	return nil
 }
 
 // UsedBytes returns the total size of a user's stored messages.
@@ -714,18 +737,17 @@ func (s *Store) ListAliases(ctx context.Context, userID int64) ([]*Alias, error)
 	return out, rows.Err()
 }
 
-// DeleteAlias removes an alias.
-func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM aliases WHERE id = ?`, id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
+// DeleteAlias removes an alias and returns its address.
+func (s *Store) DeleteAlias(ctx context.Context, id int64) (string, error) {
+	var addr string
+	err := s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		err := tx.QueryRowContext(ctx, `DELETE FROM aliases WHERE id = ? RETURNING address`, id).Scan(&addr)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
-		return nil
+		return err
 	})
+	return addr, err
 }
 
 // ResolveAddress finds the user that receives mail for addr, considering

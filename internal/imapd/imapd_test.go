@@ -380,6 +380,73 @@ func TestLoginThrottled(t *testing.T) {
 	expectCode(t, "LOGIN after too many failures", c.Login(testUser, testPassword).Wait(), imap.ResponseCodeUnavailable)
 }
 
+func TestSessionRevokedWhenAccountChanges(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// interval overrides userCheckInterval; the default is too long for
+		// the test to pass unless the change is noticed immediately.
+		interval time.Duration
+		change   func(env *testEnv) error
+	}{
+		{"disabled", 0, func(env *testEnv) error {
+			disabled := true
+			return env.st.UpdateUser(ctx, env.user.ID, store.UserUpdate{Disabled: &disabled})
+		}},
+		{"password changed", 0, func(env *testEnv) error {
+			return env.st.SetPassword(ctx, env.user.ID, "a different password")
+		}},
+		{"deleted", 0, func(env *testEnv) error { return env.st.DeleteUser(ctx, env.user.ID) }},
+		// Another process, such as the command-line tool, does not notify
+		// the server; the periodic check notices.
+		{"changed by another process", 50 * time.Millisecond, func(env *testEnv) error {
+			_, err := env.st.DB().ExecContext(ctx, `UPDATE users SET disabled = 1 WHERE id = ?`, env.user.ID)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.interval > 0 {
+				old := userCheckInterval
+				userCheckInterval = tc.interval
+				t.Cleanup(func() { userCheckInterval = old })
+			}
+			env := newTestEnv(t, Options{})
+			env.createUser(t, "bob@example.com", 0)
+			bob := env.dial(t, nil)
+			if err := bob.Login("bob@example.com", testPassword).Wait(); err != nil {
+				t.Fatalf("LOGIN bob: %v", err)
+			}
+			c := env.login(t, nil)
+			mustSelect(t, c, "INBOX", false)
+			idle, err := c.Idle()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer idle.Close()
+			if tc.interval > 0 {
+				// Valid logins survive the periodic checks.
+				time.Sleep(5 * tc.interval)
+				select {
+				case <-c.Closed():
+					t.Fatal("session closed before the account changed")
+				default:
+				}
+			}
+			if err := tc.change(env); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-c.Closed():
+			case <-time.After(waitTimeout):
+				t.Fatal("session still open after the account changed")
+			}
+			if err := bob.Noop().Wait(); err != nil {
+				t.Errorf("other user's session: NOOP: %v", err)
+			}
+		})
+	}
+}
+
 func TestTLS(t *testing.T) {
 	serverConf, clientConf := testTLSConfigs(t)
 	env := startEnv(t, Options{TLSConfig: serverConf})

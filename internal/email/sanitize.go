@@ -3,8 +3,11 @@ package email
 import (
 	"html/template"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/microcosm-cc/bluemonday"
 	"golang.org/x/net/html"
@@ -68,9 +71,95 @@ func htmlPolicy() *bluemonday.Policy {
 var (
 	cssURL       = regexp.MustCompile(`(?i)url\(\s*(['"]?)(.*?)(['"]?)\s*\)`)
 	cssImport    = regexp.MustCompile(`(?i)@import[^;]*;?`)
-	cssDangerous = regexp.MustCompile(`(?i)(expression\s*\(|javascript:|vbscript:|-moz-binding|behavior\s*:)`)
+	cssDangerous = regexp.MustCompile(`(?i)(expression\s*\(|javascript:|vbscript:|-moz-binding|behavior\s*:|image-set\s*\()`)
 	cssPosition  = regexp.MustCompile(`(?i)position\s*:\s*(fixed|absolute)`)
 )
+
+// normalizeCSS decodes CSS escapes and removes comments, so the checks that
+// follow see the text exactly as the browser will tokenize it: otherwise
+// "u\72l(" or "posi/**/tion" would slip past them. Decoded backslashes are
+// dropped, so the result contains no escapes for the browser to decode again.
+func normalizeCSS(css string) string {
+	if strings.IndexByte(css, '\\') >= 0 {
+		css = decodeCSSEscapes(css)
+	}
+	if !strings.Contains(css, "/*") {
+		return css
+	}
+	var b strings.Builder
+	for {
+		i := strings.Index(css, "/*")
+		if i < 0 {
+			b.WriteString(css)
+			break
+		}
+		// A space, not nothing, so "a/**/b" doesn't become one token.
+		b.WriteString(css[:i])
+		b.WriteByte(' ')
+		j := strings.Index(css[i+2:], "*/")
+		if j < 0 {
+			break
+		}
+		css = css[i+2+j+2:]
+	}
+	return b.String()
+}
+
+// decodeCSSEscapes replaces CSS escape sequences ("\75", "\u") with the
+// characters they stand for, following CSS Syntax §4.3.7.
+func decodeCSSEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		i++
+		j := i
+		for j < len(s) && j-i < 6 && isHexDigit(s[j]) {
+			j++
+		}
+		var r rune
+		switch {
+		case j > i:
+			v, _ := strconv.ParseUint(s[i:j], 16, 32)
+			r = utf8.RuneError
+			if v != 0 && v <= unicode.MaxRune && (v < 0xD800 || v > 0xDFFF) {
+				r = rune(v)
+			}
+			i = j
+			// One whitespace character ends a hex escape and is part of it.
+			if i < len(s) {
+				switch s[i] {
+				case '\r':
+					i++
+					if i < len(s) && s[i] == '\n' {
+						i++
+					}
+				case ' ', '\t', '\n', '\f':
+					i++
+				}
+			}
+		case i >= len(s), s[i] == '\n', s[i] == '\r', s[i] == '\f':
+			// A backslash before a newline or at the end is not an escape.
+			continue
+		default:
+			var size int
+			r, size = utf8.DecodeRuneInString(s[i:])
+			i += size
+		}
+		if r != '\\' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
 
 // RenderHTML sanitizes untrusted message HTML and wraps it in a standalone
 // document with a restrictive Content-Security-Policy.
@@ -163,6 +252,7 @@ func sanitizeCSS(css string, opts SanitizeOptions) (string, bool) {
 	if strings.TrimSpace(css) == "" {
 		return "", false
 	}
+	css = normalizeCSS(css)
 	// Removing text can join what surrounds it into a new match, as in
 	// "@@import;import", so repeat until nothing changes.
 	for {
@@ -245,7 +335,7 @@ func postProcess(fragment string, opts SanitizeOptions) (string, bool, bool) {
 						}
 					}
 				case a.Key == "style":
-					a.Val = cssDangerous.ReplaceAllString(a.Val, "blocked(")
+					a.Val = cssDangerous.ReplaceAllString(normalizeCSS(a.Val), "blocked(")
 					a.Val = cssURL.ReplaceAllStringFunc(a.Val, func(m string) string {
 						sub := cssURL.FindStringSubmatch(m)
 						u, ok, remote := rewriteURL(strings.TrimSpace(sub[2]), opts)

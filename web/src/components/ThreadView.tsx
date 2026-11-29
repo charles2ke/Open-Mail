@@ -32,7 +32,7 @@ import { useHotkeys } from "../hooks";
 import { keys, useLabels, useMailboxes } from "../queries";
 import { useSession } from "../session";
 import type { Address, Attachment, Message, MessageView } from "../types";
-import { displayName, fileKind, firstName, formatBytes, fullDate, listDate, messageDate, parseAddresses, plural } from "../util";
+import { displayName, fileKind, firstName, formatBytes, fullDate, listDate, messageDate, parseAddresses, plural, textToHTML } from "../util";
 import type { OpenItem, ResolvedView } from "../views";
 import { ActionBar } from "./ActionBar";
 import { Avatar, Chip, EmptyState, Spinner } from "./common";
@@ -571,7 +571,12 @@ function ExpandedMessage({ m, isOnly, laterIds, onCollapse, onGone }: ExpandedPr
     if (url.toLowerCase().startsWith("mailto:")) {
       try {
         const u = new URL(url);
-        composer.compose({ to: parseAddresses(decodeURIComponent(u.pathname)), subject: u.searchParams.get("subject") || "unsubscribe", html: u.searchParams.get("body") ?? "" });
+        // The body comes from the sender, so it is plain text, never markup.
+        composer.compose({
+          to: parseAddresses(decodeURIComponent(u.pathname)),
+          subject: u.searchParams.get("subject") || "unsubscribe",
+          html: textToHTML(u.searchParams.get("body") ?? ""),
+        });
       } catch {
         toast.error(new Error("The unsubscribe address is not valid."));
       }

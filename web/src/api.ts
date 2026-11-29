@@ -3,6 +3,7 @@ import type {
   Address,
   Alias,
   AttachmentRef,
+  AuditPage,
   ComposeState,
   Contact,
   DNSRecord,
@@ -24,6 +25,7 @@ import type {
   Thread,
   Upload,
   User,
+  WebSession,
 } from "./types";
 
 export class ApiError extends Error {
@@ -137,6 +139,9 @@ export const api = {
   saveSettings: (s: Settings) => put<Settings>("/api/settings", s),
   updateAccount: (displayName: string) => patch<User>("/api/account", { display_name: displayName }),
   changePassword: (current: string, next: string) => post<unknown>("/api/account/password", { current, new: next }),
+  sessions: () => get<WebSession[]>("/api/account/sessions"),
+  revokeSession: (id: string) => del<unknown>(`/api/account/sessions/${encodeURIComponent(id)}`),
+  revokeOtherSessions: () => del<{ ended: number }>("/api/account/sessions"),
   myAliases: () => get<Alias[]>("/api/account/aliases"),
 
   filters: () => get<Filter[]>("/api/filters"),
@@ -162,12 +167,15 @@ export const api = {
       body: { display_name?: string; is_admin?: boolean; disabled?: boolean; quota_bytes?: number; password?: string },
     ) => patch<User>(`/api/admin/users/${id}`, body),
     deleteUser: (id: number) => del<unknown>(`/api/admin/users/${id}`),
+    signOutUser: (id: number) => post<{ ended: number }>(`/api/admin/users/${id}/signout`),
     aliases: () => get<Alias[]>("/api/admin/aliases"),
     createAlias: (address: string, userId: number) => post<Alias>("/api/admin/aliases", { address, user_id: userId }),
     deleteAlias: (id: number) => del<unknown>(`/api/admin/aliases/${id}`),
     queue: () => get<QueueEntry[]>("/api/admin/queue"),
     retryQueue: (id: number) => post<unknown>(`/api/admin/queue/${id}/retry`),
     deleteQueue: (id: number) => del<unknown>(`/api/admin/queue/${id}`),
+    audit: (q: string, before?: number) =>
+      get<AuditPage>(`/api/admin/audit?${new URLSearchParams({ q, ...(before ? { before: String(before) } : {}) })}`),
   },
 };
 

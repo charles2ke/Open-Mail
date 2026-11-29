@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -149,7 +150,7 @@ func (a *API) changePassword(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 		return err
 	}
 	ctx := r.Context()
-	if _, err := a.auth.Login(ctx, a.clientAddr(r), c.user.Email, req.Current); err != nil {
+	if _, err := a.auth.Login(ctx, store.SourceWeb, a.clientAddr(r), c.user.Email, req.Current); err != nil {
 		if errors.Is(err, store.ErrInvalidCredentials) {
 			return errStatus(http.StatusForbidden, "your current password is incorrect")
 		}
@@ -159,10 +160,53 @@ func (a *API) changePassword(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 		return err
 	}
 	// Sign out everywhere else.
-	if err := a.st.DeleteUserSessions(ctx, c.user.ID, c.token); err != nil {
+	n, err := a.st.DeleteUserSessions(ctx, c.user.ID, c.token)
+	if err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "password.change", c.user.Email, signedOut(n))
 	return ok(w, map[string]bool{"ok": true})
+}
+
+// signedOut describes how many sessions an action ended, for the audit log.
+func signedOut(n int64) string {
+	if n == 1 {
+		return "ended 1 session"
+	}
+	return fmt.Sprintf("ended %d sessions", n)
+}
+
+func (a *API) listSessions(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	list, err := a.st.ListSessions(r.Context(), c.user.ID, c.token, a.sessions)
+	if err != nil {
+		return err
+	}
+	return ok(w, list)
+}
+
+// revokeSession ends one of the user's other sessions, for example on a
+// lost device.
+func (a *API) revokeSession(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	id := r.PathValue("id")
+	if id == store.SessionID(c.token) {
+		return badRequest("use Sign out to end the session you are using")
+	}
+	ip, err := a.st.RevokeSession(r.Context(), c.user.ID, id)
+	if err != nil {
+		return err
+	}
+	a.audit(r, c.user.Email, "session.revoke", c.user.Email, "ended the session from "+ip)
+	return ok(w, map[string]bool{"ok": true})
+}
+
+// revokeOtherSessions ends all of the user's sessions except the current one.
+func (a *API) revokeOtherSessions(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	n, err := a.st.DeleteUserSessions(r.Context(), c.user.ID, c.token)
+	if err != nil {
+		return err
+	}
+	a.audit(r, c.user.Email, "session.revoke", c.user.Email, signedOut(n))
+	return ok(w, map[string]int64{"ended": n})
 }
 
 func (a *API) myAliases(w http.ResponseWriter, r *http.Request, c *reqCtx) error {

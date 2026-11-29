@@ -85,6 +85,25 @@ func aligned(a, b string, mode dmarc.AlignmentMode) bool {
 	return orgDomain(a) == orgDomain(b)
 }
 
+// senderVerified reports whether the envelope sender passed SPF or the
+// message carries a valid DKIM signature of the sender's domain, so that
+// replies to it reach the real sender rather than a forged address.
+func (v *authVerdict) senderVerified(mailFrom string) bool {
+	domain := email.DomainOf(mailFrom)
+	if domain == "" {
+		return false
+	}
+	if v.spf == spf.Pass {
+		return true
+	}
+	for _, d := range v.dkim {
+		if d.Err == nil && aligned(d.Domain, domain, dmarc.AlignmentRelaxed) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkAuth evaluates SPF for the envelope sender, DKIM signatures and the
 // DMARC policy of the From domain. localFrom reports whether the From
 // domain is hosted here, in which case unauthenticated mail is treated as

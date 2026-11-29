@@ -475,10 +475,10 @@ func (a *API) getAttachment(w http.ResponseWriter, r *http.Request, c *reqCtx) e
 	h := w.Header()
 	h.Set("Content-Type", ct)
 	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": safeFilename(att.Filename, "attachment")}))
-	if ct != "application/pdf" {
-		// Browsers refuse to run their PDF viewer in sandboxed documents.
-		h.Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")
-	}
+	// The attachment comes from the sender but is served from this origin, so
+	// it is sandboxed like the message itself. Chromium's and Firefox's PDF
+	// viewers both work in a sandboxed document.
+	h.Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")
 	h.Set("Cache-Control", "private, max-age=3600")
 	_, err = w.Write(body)
 	return err

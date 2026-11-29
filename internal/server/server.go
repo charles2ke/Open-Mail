@@ -111,6 +111,8 @@ func Run(ctx context.Context, opts Options) error {
 		QueueMaxAge:     cfg.QueueMaxAge,
 		DisableOutbound: cfg.DisableOutbound,
 		OutboundPort:    cfg.OutboundPort,
+		OutboundTLS:     cfg.OutboundTLS,
+		AllowPrivateMX:  cfg.OutboundAllowPrivate,
 		Resolver:        opts.Resolver,
 		Dial:            opts.Dial,
 		Logger:          log.With("service", "delivery"),
@@ -152,9 +154,13 @@ func Run(ctx context.Context, opts Options) error {
 		s := &http.Server{
 			Handler:           h,
 			ReadHeaderTimeout: 15 * time.Second,
-			IdleTimeout:       2 * time.Minute,
-			MaxHeaderBytes:    64 << 10,
-			ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+			// Bounds reading a request, including its body, while leaving
+			// time for large uploads. It does not limit how long a handler
+			// runs, so event streams are not affected.
+			ReadTimeout:    10 * time.Minute,
+			IdleTimeout:    2 * time.Minute,
+			MaxHeaderBytes: 64 << 10,
+			ErrorLog:       slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 		}
 		httpServers = append(httpServers, s)
 		return s
@@ -201,23 +207,25 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	apiHandler = api.New(st, d, authn, hub, api.Options{
-		Hostname:        cfg.Hostname,
-		PublicURL:       cfg.PublicURL,
-		Version:         opts.Version,
-		SecureCookies:   cfg.SecureCookies || cfg.HTTPSAddr != "",
-		TrustProxy:      cfg.TrustProxy,
-		MaxUploadBytes:  cfg.MaxUploadBytes,
-		MaxMessageBytes: cfg.MaxMessageBytes,
-		SetupToken:      setupToken,
-		TLS:             mailTLS != nil,
-		IMAPPort:        ports["imap"],
-		IMAPSPort:       ports["imaps"],
-		SubmissionPort:  ports["submission"],
-		SubmissionsPort: ports["submissions"],
-		SMTPPort:        ports["smtp"],
-		Static:          opts.Static,
-		Resolver:        opts.Resolver,
-		Logger:          log.With("service", "http"),
+		Hostname:           cfg.Hostname,
+		PublicURL:          cfg.PublicURL,
+		Version:            opts.Version,
+		SecureCookies:      cfg.SecureCookies || cfg.HTTPSAddr != "" || strings.HasPrefix(cfg.PublicURL, "https://"),
+		TrustProxy:         cfg.TrustProxy,
+		SessionLifetime:    cfg.SessionLifetime,
+		SessionIdleTimeout: cfg.SessionIdleTimeout,
+		MaxUploadBytes:     cfg.MaxUploadBytes,
+		MaxMessageBytes:    cfg.MaxMessageBytes,
+		SetupToken:         setupToken,
+		TLS:                mailTLS != nil,
+		IMAPPort:           ports["imap"],
+		IMAPSPort:          ports["imaps"],
+		SubmissionPort:     ports["submission"],
+		SubmissionsPort:    ports["submissions"],
+		SMTPPort:           ports["smtp"],
+		Static:             opts.Static,
+		Resolver:           opts.Resolver,
+		Logger:             log.With("service", "http"),
 	})
 	for _, s := range httpServers {
 		s.RegisterOnShutdown(apiHandler.Shutdown)
@@ -226,7 +234,7 @@ func Run(ctx context.Context, opts Options) error {
 	bg, stopBG := context.WithCancel(context.WithoutCancel(ctx))
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() { d.Run(bg) })
-	bgWG.Go(func() { maintain(bg, st, log) })
+	bgWG.Go(func() { maintain(bg, st, log, cfg.AuditRetention) })
 
 	errc := make(chan error, len(services))
 	var serveWG sync.WaitGroup
@@ -311,6 +319,10 @@ func bootstrap(ctx context.Context, st *store.Store, cfg config.Config, log *slo
 			return "", fmt.Errorf("creating administrator %s: %w", addr, err)
 		}
 		log.Info("created administrator account", "email", u.Email)
+		if err := st.AddAudit(ctx, store.AuditEntry{Action: "user.create", Target: u.Email, Source: store.SourceSystem,
+			Detail: "administrator from the server configuration"}); err != nil {
+			log.Error("audit: recording event", "action", "user.create", "err", err)
+		}
 		return "", nil
 	}
 	n, err := st.CountUsers(ctx)
@@ -449,7 +461,7 @@ func prefetchCertificate(ctx context.Context, m *autocert.Manager, host string, 
 func httpsRedirect(publicURL string, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/healthz" || p == "/mail/config-v1.1.xml" || strings.HasPrefix(p, "/.well-known/autoconfig/") {
+		if p == "/healthz" || p == "/readyz" || p == "/mail/config-v1.1.xml" || strings.HasPrefix(p, "/.well-known/autoconfig/") {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -461,8 +473,9 @@ func httpsRedirect(publicURL string, h http.Handler) http.Handler {
 	})
 }
 
-// maintain periodically removes expired data.
-func maintain(ctx context.Context, st *store.Store, log *slog.Logger) {
+// maintain periodically removes expired data, including audit log entries
+// older than auditRetention (zero keeps them).
+func maintain(ctx context.Context, st *store.Store, log *slog.Logger, auditRetention time.Duration) {
 	t := time.NewTimer(time.Minute)
 	defer t.Stop()
 	for {
@@ -473,6 +486,13 @@ func maintain(ctx context.Context, st *store.Store, log *slog.Logger) {
 		}
 		if err := st.Cleanup(ctx); err != nil && ctx.Err() == nil {
 			log.Warn("cleanup failed", "err", err)
+		}
+		if auditRetention > 0 {
+			if n, err := st.PruneAudit(ctx, time.Now().Add(-auditRetention)); err != nil && ctx.Err() == nil {
+				log.Warn("pruning the audit log failed", "err", err)
+			} else if n > 0 {
+				log.Info("pruned the audit log", "count", n)
+			}
 		}
 		cutoff := time.Now().Add(-TrashRetention)
 		for _, special := range []string{store.SpecialTrash, store.SpecialJunk} {

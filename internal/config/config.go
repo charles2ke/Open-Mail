@@ -59,6 +59,12 @@ type Config struct {
 	RelayTLS string
 	// OutboundPort is the TCP port used for direct-to-MX delivery (25).
 	OutboundPort int
+	// OutboundTLS is the TLS policy for direct-to-MX delivery:
+	// "opportunistic", "require" or "verify".
+	OutboundTLS string
+	// OutboundAllowPrivate permits direct-to-MX delivery to loopback,
+	// private and link-local addresses.
+	OutboundAllowPrivate bool
 	// DisableOutbound keeps remote mail queued instead of delivering it.
 	DisableOutbound bool
 	// QueueMaxAge is how long delivery is retried before bouncing.
@@ -72,12 +78,32 @@ type Config struct {
 	AdminEmail    string
 	AdminPassword string
 
+	// AdminPasswordFile and RelayPasswordFile name files that hold
+	// AdminPassword and RelayPassword (for example Docker or Kubernetes
+	// secrets), which keeps the secrets out of the environment and the
+	// process list. Validate reads them.
+	AdminPasswordFile string
+	RelayPasswordFile string
+
 	// SecureCookies forces the Secure flag on session cookies.
 	SecureCookies bool
 	// TrustProxy honours X-Forwarded-For / X-Forwarded-Proto headers.
 	TrustProxy bool
 
+	// SessionLifetime is how long a web sign-in lasts at most; users must
+	// sign in again after it, however active the session is.
+	SessionLifetime time.Duration
+	// SessionIdleTimeout ends web sessions that have not been used for this
+	// long. Zero means SessionLifetime.
+	SessionIdleTimeout time.Duration
+
+	// AuditRetention is how long audit log entries are kept. Zero keeps
+	// them forever.
+	AuditRetention time.Duration
+
 	LogLevel string
+	// LogFormat is "text" or "json".
+	LogFormat string
 
 	// envErrs lists environment variables with invalid values; Validate
 	// reports them.
@@ -102,9 +128,13 @@ func Default() Config {
 		RelayPort:         587,
 		RelayTLS:          "starttls",
 		OutboundPort:      25,
+		OutboundTLS:       "opportunistic",
 		QueueMaxAge:       5 * 24 * time.Hour,
 		InboundAuthChecks: true,
+		SessionLifetime:   30 * 24 * time.Hour,
+		AuditRetention:    365 * 24 * time.Hour,
 		LogLevel:          "info",
+		LogFormat:         "text",
 	}
 }
 
@@ -168,14 +198,22 @@ func Register(fs *flag.FlagSet, cfg *Config) {
 	str(&cfg.RelayPassword, "relay-password", "TITOMAIL_RELAY_PASSWORD", "smarthost password")
 	str(&cfg.RelayTLS, "relay-tls", "TITOMAIL_RELAY_TLS", "smarthost TLS mode: starttls, tls or none")
 	integer(&cfg.OutboundPort, "outbound-port", "TITOMAIL_OUTBOUND_PORT", "TCP port for direct MX delivery")
+	str(&cfg.OutboundTLS, "outbound-tls", "TITOMAIL_OUTBOUND_TLS", "TLS policy for direct MX delivery: opportunistic, require (encrypt, don't verify) or verify (encrypt and verify the MX certificate)")
+	boolean(&cfg.OutboundAllowPrivate, "outbound-allow-private", "TITOMAIL_OUTBOUND_ALLOW_PRIVATE", "allow direct MX delivery to loopback, private and link-local addresses")
 	boolean(&cfg.DisableOutbound, "disable-outbound", "TITOMAIL_DISABLE_OUTBOUND", "keep remote mail queued instead of delivering it")
 	duration(&cfg.QueueMaxAge, "queue-max-age", "TITOMAIL_QUEUE_MAX_AGE", "how long to retry outbound delivery before bouncing")
 	boolean(&cfg.InboundAuthChecks, "inbound-auth-checks", "TITOMAIL_INBOUND_AUTH_CHECKS", "verify SPF/DKIM/DMARC on inbound mail")
 	str(&cfg.AdminEmail, "admin-email", "TITOMAIL_ADMIN_EMAIL", "bootstrap administrator address (created on first start)")
 	str(&cfg.AdminPassword, "admin-password", "TITOMAIL_ADMIN_PASSWORD", "bootstrap administrator password")
+	str(&cfg.AdminPasswordFile, "admin-password-file", "TITOMAIL_ADMIN_PASSWORD_FILE", "read the bootstrap administrator password from this file")
+	str(&cfg.RelayPasswordFile, "relay-password-file", "TITOMAIL_RELAY_PASSWORD_FILE", "read the smarthost password from this file")
 	boolean(&cfg.SecureCookies, "secure-cookies", "TITOMAIL_SECURE_COOKIES", "always set the Secure flag on cookies")
 	boolean(&cfg.TrustProxy, "trust-proxy", "TITOMAIL_TRUST_PROXY", "trust X-Forwarded-* headers from a reverse proxy")
+	duration(&cfg.SessionLifetime, "session-lifetime", "TITOMAIL_SESSION_LIFETIME", "how long a web sign-in lasts at most")
+	duration(&cfg.SessionIdleTimeout, "session-idle-timeout", "TITOMAIL_SESSION_IDLE_TIMEOUT", "sign out web sessions unused for this long (0 = session-lifetime)")
+	duration(&cfg.AuditRetention, "audit-retention", "TITOMAIL_AUDIT_RETENTION", "how long to keep audit log entries (0 = forever)")
 	str(&cfg.LogLevel, "log-level", "TITOMAIL_LOG_LEVEL", "log level: debug, info, warn or error")
+	str(&cfg.LogFormat, "log-format", "TITOMAIL_LOG_FORMAT", "log format: text or json")
 }
 
 // fromEnv sets *p from the environment variable env if it is set. Invalid
@@ -217,12 +255,32 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("relay-tls must be starttls, tls or none (got %q)", c.RelayTLS))
 	}
+	switch c.OutboundTLS {
+	case "opportunistic", "require", "verify":
+	default:
+		errs = append(errs, fmt.Errorf("outbound-tls must be opportunistic, require or verify (got %q)", c.OutboundTLS))
+	}
 	if c.MaxMessageBytes <= 0 {
 		errs = append(errs, errors.New("max-message-bytes must be positive"))
 	}
 	if c.MaxUploadBytes <= 0 || c.MaxUploadBytes > c.MaxMessageBytes {
 		errs = append(errs, errors.New("max-upload-bytes must be positive and not exceed max-message-bytes"))
 	}
+	switch c.LogFormat {
+	case "text", "json":
+	default:
+		errs = append(errs, fmt.Errorf("log-format must be text or json (got %q)", c.LogFormat))
+	}
+	if c.SessionLifetime < 5*time.Minute {
+		errs = append(errs, errors.New("session-lifetime must be at least 5m"))
+	}
+	if c.SessionIdleTimeout != 0 && (c.SessionIdleTimeout < 5*time.Minute || c.SessionIdleTimeout > c.SessionLifetime) {
+		errs = append(errs, errors.New("session-idle-timeout must be 0 or between 5m and session-lifetime"))
+	}
+	if c.AuditRetention < 0 {
+		errs = append(errs, errors.New("audit-retention must not be negative"))
+	}
+	errs = append(errs, c.loadSecrets()...)
 	if c.PublicURL == "" {
 		switch {
 		case c.HTTPSAddr != "":
@@ -238,6 +296,40 @@ func (c *Config) Validate() error {
 // TLSEnabled reports whether a TLS certificate source is configured.
 func (c *Config) TLSEnabled() bool {
 	return c.ACME || c.TLSCert != ""
+}
+
+// loadSecrets reads the secrets that are given as files. A file is read
+// once: its field is cleared afterwards, so validating again is harmless.
+func (c *Config) loadSecrets() []error {
+	var errs []error
+	for _, s := range []struct {
+		name        string
+		file, value *string
+	}{
+		{"admin-password", &c.AdminPasswordFile, &c.AdminPassword},
+		{"relay-password", &c.RelayPasswordFile, &c.RelayPassword},
+	} {
+		if *s.file == "" {
+			continue
+		}
+		if *s.value != "" {
+			errs = append(errs, fmt.Errorf("%s and %s-file are mutually exclusive", s.name, s.name))
+			continue
+		}
+		b, err := os.ReadFile(*s.file)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s-file: %w", s.name, err))
+			continue
+		}
+		// Editors and "echo" add a final newline that isn't part of the secret.
+		v := strings.TrimRight(string(b), "\r\n")
+		if v == "" {
+			errs = append(errs, fmt.Errorf("%s-file %s is empty", s.name, *s.file))
+			continue
+		}
+		*s.value, *s.file = v, ""
+	}
+	return errs
 }
 
 func portSuffix(addr, defaultPort string) string {

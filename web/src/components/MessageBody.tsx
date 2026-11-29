@@ -36,6 +36,7 @@ export function MessageBody({ document: doc, showQuotes, onMailto }: Props) {
     ro.observe(d.body);
     ro.observe(d.documentElement);
     const onClick = (e: MouseEvent) => {
+      if (e.button > 1) return;
       const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
       if (!a) return;
       const href = a.getAttribute("href") ?? "";
@@ -49,12 +50,20 @@ export function MessageBody({ document: doc, showQuotes, onMailto }: Props) {
         }
       } else if (href.startsWith("#")) {
         e.preventDefault();
+      } else if (/^https?:$/.test(a.protocol)) {
+        // Open web links from the app rather than from the frame, so the new
+        // tab is an ordinary page without the frame's sandbox and the frame
+        // never needs allow-popups-to-escape-sandbox.
+        e.preventDefault();
+        window.open(a.href, "_blank", "noopener,noreferrer");
       }
     };
     d.addEventListener("click", onClick);
+    d.addEventListener("auxclick", onClick);
     cleanup.current = () => {
       ro.disconnect();
       d.removeEventListener("click", onClick);
+      d.removeEventListener("auxclick", onClick);
     };
   };
 
@@ -69,7 +78,7 @@ export function MessageBody({ document: doc, showQuotes, onMailto }: Props) {
       ref={ref}
       className="msg-frame"
       title="Message"
-      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      sandbox="allow-same-origin allow-popups"
       srcDoc={doc}
       onLoad={onLoad}
       style={{ height }}

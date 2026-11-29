@@ -104,6 +104,64 @@ export function textToHTML(s: string): string {
   return escapeHTML(s).replace(/\r?\n/g, "<br>");
 }
 
+const activeTags = new Set([
+  "script", "style", "link", "meta", "base", "title", "head", "iframe", "frame", "frameset", "object", "embed",
+  "applet", "form", "input", "button", "select", "textarea", "option", "template", "slot", "portal", "noscript",
+  "svg", "math", "audio", "video", "source", "track", "canvas", "dialog",
+]);
+const urlAttrs = new Set(["href", "src", "background", "action", "formaction", "poster", "cite", "longdesc", "lowsrc", "dynsrc", "xlink:href"]);
+
+function safeURL(value: string): boolean {
+  // Browsers ignore control characters and whitespace inside a scheme, as in "java\tscript:".
+  const v = value.replace(/[\u0000-\u0020\u007f]/g, "").toLowerCase();
+  const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
+  if (!scheme) return true;
+  if (scheme === "data") return v.startsWith("data:image/") && !v.startsWith("data:image/svg");
+  return ["http", "https", "mailto", "tel", "cid"].includes(scheme);
+}
+
+function unsafeStyle(css: string): boolean {
+  // Decode comments and escapes first so that "posi/**/tion:\66ixed" is caught too.
+  const v = css
+    .replace(/\/\*[\s\S]*?(\*\/|$)/g, "")
+    .replace(/\\([0-9a-f]{1,6})\s?|\\([\s\S])/gi, (_, hex?: string, ch?: string) =>
+      hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : (ch ?? ""),
+    );
+  return /expression\s*\(|javascript:|-moz-binding|behavior\s*:|position\s*:\s*(fixed|absolute|sticky)/i.test(v);
+}
+
+/**
+ * Removes active content (scripts, event handlers, frames, forms, refreshes and
+ * javascript: URLs) from HTML before it is placed in the editor, which runs in
+ * the app's own origin. The server already sanitizes the HTML it returns; this
+ * is a second line of defense.
+ */
+export function sanitizeEditorHTML(html: string): string {
+  const doc = new DOMParser().parseFromString(`<!DOCTYPE html><body>${html}</body>`, "text/html");
+  const clean = (el: Element) => {
+    for (const child of Array.from(el.children)) {
+      if (activeTags.has(child.localName.toLowerCase())) {
+        child.remove();
+        continue;
+      }
+      for (const attr of Array.from(child.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (
+          name.startsWith("on") ||
+          ["srcdoc", "srcset", "ping", "is"].includes(name) ||
+          (urlAttrs.has(name) && !safeURL(attr.value)) ||
+          (name === "style" && unsafeStyle(attr.value))
+        ) {
+          child.removeAttribute(attr.name);
+        }
+      }
+      clean(child);
+    }
+  };
+  clean(doc.body);
+  return doc.body.innerHTML;
+}
+
 const emailRe = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
 
 export function isValidEmail(addr: string): boolean {
@@ -164,6 +222,32 @@ export function participantSummary(c: Conversation, mine: Set<string>, showRecip
 
 export function plural(n: number, one: string, many = one + "s"): string {
   return `${n} ${n === 1 ? one : many}`;
+}
+
+// Checked in order: Edge and Opera also name Chrome, Chrome names Safari,
+// iOS names Mac OS X and Android names Linux.
+const browserNames: [RegExp, string][] = [
+  [/\bEdg(e|A|iOS)?\//, "Edge"],
+  [/\bOPR\/|\bOpera\b/, "Opera"],
+  [/\bFirefox\/|\bFxiOS\//, "Firefox"],
+  [/Chrome\/|\bCriOS\/|\bChromium\//, "Chrome"],
+  [/\bSafari\//, "Safari"],
+];
+const systemNames: [RegExp, string][] = [
+  [/\biPhone|\biPad|\biPod/, "iOS"],
+  [/\bAndroid\b/, "Android"],
+  [/\bCrOS\b/, "ChromeOS"],
+  [/\bWindows\b/, "Windows"],
+  [/\bMac OS X\b|\bMacintosh\b/, "macOS"],
+  [/\bLinux\b/, "Linux"],
+];
+
+/** Describes a browser by its User-Agent header, such as "Firefox on Windows". */
+export function describeBrowser(userAgent: string): string {
+  const browser = browserNames.find(([re]) => re.test(userAgent))?.[1];
+  const system = systemNames.find(([re]) => re.test(userAgent))?.[1];
+  if (browser && system) return `${browser} on ${system}`;
+  return browser ?? system ?? (userAgent.trim() || "Unknown browser");
 }
 
 export function fileKind(contentType: string, filename: string): "image" | "pdf" | "doc" | "sheet" | "archive" | "audio" | "video" | "file" {

@@ -12,6 +12,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -49,6 +51,9 @@ const (
 	MessagesUpdated
 	// MailboxesChanged: mailboxes were created, renamed, deleted or (un)subscribed.
 	MailboxesChanged
+	// UserChanged: the user was deleted, disabled or enabled, or their
+	// password changed. Logged-in connections must call RecheckUser.
+	UserChanged
 )
 
 // Change describes a committed modification of a user's mail data.
@@ -73,12 +78,17 @@ type Store struct {
 	nextID    int
 }
 
-// Open opens (and creates or migrates) the database at path.
+// Open opens (and creates or migrates) the database at path. The database
+// holds password hashes, DKIM private keys and all mail, so it is made
+// accessible to its owner only.
 func Open(path string) (*Store, error) {
 	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
+	}
+	if err := restrictFiles(path); err != nil {
+		return nil, err
 	}
 	dsn := "file:" + path +
 		"?_pragma=journal_mode(WAL)" +
@@ -102,6 +112,54 @@ func Open(path string) (*Store, error) {
 
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
+
+// restrictFiles creates the database file with owner-only permissions and
+// removes group and other permissions from an existing database and its
+// WAL files. SQLite gives new WAL files the permissions of the database.
+func restrictFiles(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		f.Close()
+	} else if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			if err := os.Chmod(p, perm&0o700); err != nil {
+				slog.Warn("cannot make database file private", "file", p, "err", err)
+			}
+		}
+	}
+	return nil
+}
+
+// Ping checks that the database can be read.
+func (s *Store) Ping(ctx context.Context) error {
+	var v string
+	return s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&v)
+}
+
+// Backup writes a consistent copy of the database to path, which must not
+// exist yet. It is safe to run while the server is using the database. The
+// copy is readable by its owner only.
+func (s *Store) Backup(ctx context.Context, path string) error {
+	// VACUUM INTO accepts an empty file, so create it first with the
+	// permissions the copy should have.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
+}
 
 // DB exposes the underlying database for read-only diagnostics.
 func (s *Store) DB() *sql.DB { return s.db }

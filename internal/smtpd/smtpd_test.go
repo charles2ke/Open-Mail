@@ -318,6 +318,68 @@ func TestMXPartialFailureIsQueued(t *testing.T) {
 	wantCode(t, err, 552, "5.2.2")
 }
 
+// Retried local deliveries keep the inbound verdict, and vacation replies
+// only go to senders that passed SPF or DKIM.
+func TestMXVerdictForRetriesAndVacationReplies(t *testing.T) {
+	e := setup(t, true)
+	ctx := context.Background()
+	e.res.txt = map[string][]string{
+		"verified.test":          {"v=spf1 ip4:127.0.0.1 -all"},
+		"quarantine.test":        {"v=spf1 -all"},
+		"_dmarc.quarantine.test": {"v=DMARC1; p=quarantine"},
+	}
+	settings := e.alice.Settings
+	settings.Vacation = store.Vacation{Enabled: true, Subject: "Away", Body: "Back next week."}
+	if _, err := e.st.UpdateSettings(ctx, e.alice.ID, settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{"forged@unverified.test", "carol@verified.test"} {
+		if err := transact(e.mx, nil, from, []string{"alice@example.test"}, message(from, "alice@example.test", "Question", "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies, err := e.st.ListQueue(ctx, e.alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replies) != 1 || len(replies[0].Rcpts) != 1 || replies[0].Rcpts[0].Rcpt != "carol@verified.test" {
+		t.Fatalf("auto-replies: %+v, want one to the SPF-verified sender", replies)
+	}
+
+	small, err := e.st.CreateUser(ctx, store.NewUser{Email: "small@example.test", Password: "correct horse", QuotaBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := transact(e.mx, nil, "news@quarantine.test", []string{"bob@example.test", "small@example.test"},
+		message("news@quarantine.test", "bob@example.test, small@example.test", "Deal", "")); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.mailbox(t, e.bob, store.SpecialJunk)); n != 1 {
+		t.Fatalf("bob's junk has %d messages, want 1", n)
+	}
+	q, err := e.st.ListQueue(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retry int64
+	for _, entry := range q {
+		if entry.UserID == 0 && entry.Rcpts[0].Rcpt == "small@example.test" {
+			retry = entry.ID
+		}
+	}
+	quota := int64(10 << 20)
+	if err := e.st.UpdateUser(ctx, small.ID, store.UserUpdate{QuotaBytes: &quota}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.RetryQueueEntry(ctx, retry); err != nil {
+		t.Fatalf("retrying queue entry %d: %v", retry, err)
+	}
+	e.d.ProcessQueue(ctx)
+	if junk, inbox := e.mailbox(t, small, store.SpecialJunk), e.mailbox(t, small, store.SpecialInbox); len(junk) != 1 || len(inbox) != 0 {
+		t.Fatalf("after the retry small has %d junk and %d inbox messages, want the message in junk", len(junk), len(inbox))
+	}
+}
+
 func TestSubmission(t *testing.T) {
 	e := setup(t, true)
 	ctx := context.Background()
@@ -329,6 +391,17 @@ func TestSubmission(t *testing.T) {
 	wantCode(t, transact(e.sub, login, "bob@example.test", []string{"bob@example.test"}, data), 553, "5.7.1")
 	wantCode(t, transact(e.sub, login, "alice@example.test", []string{"bob@example.test"},
 		message("bob@example.test", "dave@remote.test", "Spoof", "")), 553, "5.7.1")
+	// Recipients must see the addresses that were checked.
+	for _, header := range []string{
+		"From: alice@example.test\r\nFrom: ceo@victim.test\r\n",
+		"From: Alice <alice@example.test>, ceo(at)victim.test\r\n",
+		"From: alice@example.test\r\nSender: alice@example.test\r\nSender: ceo@victim.test\r\n",
+	} {
+		wantCode(t, transact(e.sub, login, "alice@example.test", []string{"bob@example.test"},
+			[]byte(header+"Subject: Spoof\r\n\r\nHi.\r\n")), 550, "5.6.0")
+	}
+	wantCode(t, transact(e.sub, login, "alice@example.test", []string{"bob@example.test"},
+		[]byte("From: alice@example.test\r\nSender: ceo@victim.test\r\nSubject: Spoof\r\n\r\nHi.\r\n")), 553, "5.7.1")
 
 	raw := "From: Alice <alice@example.test>\r\nTo: bob@example.test\r\nBcc: dave@remote.test\r\n" +
 		"Authentication-Results: mx.example.test; spf=pass\r\n" +
@@ -407,6 +480,73 @@ func TestSubmissionThrottlesAndRequiresTLS(t *testing.T) {
 		wantCode(t, tlsSend(sasl.NewPlainClient("", "alice@example.test", "guess")), 535, "5.7.8")
 	}
 	wantCode(t, tlsSend(good), 454, "4.7.0")
+}
+
+func TestSubmissionLoginRevokedWhenAccountChanges(t *testing.T) {
+	ctx := context.Background()
+	disable := func(e *env) error {
+		disabled := true
+		return e.st.UpdateUser(ctx, e.alice.ID, store.UserUpdate{Disabled: &disabled})
+	}
+	for _, tc := range []struct {
+		name string
+		// during makes the change between RCPT and the end of DATA.
+		during bool
+		change func(e *env) error
+	}{
+		{"disabled", false, disable},
+		{"password changed", false, func(e *env) error { return e.st.SetPassword(ctx, e.alice.ID, "another password") }},
+		{"deleted", false, func(e *env) error { return e.st.DeleteUser(ctx, e.alice.ID) }},
+		{"disabled during a transaction", true, disable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t, true)
+			c, err := gosmtp.Dial(e.sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := c.Hello("client.sender.test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Auth(sasl.NewPlainClient("", "alice@example.test", "correct horse")); err != nil {
+				t.Fatal(err)
+			}
+			send := func(subject string, change func(e *env) error) error {
+				if err := c.Mail("alice@example.test", nil); err != nil {
+					return err
+				}
+				if err := c.Rcpt("bob@example.test", nil); err != nil {
+					return err
+				}
+				if change != nil {
+					if err := change(e); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w, err := c.Data()
+				if err != nil {
+					return err
+				}
+				w.Write(message("alice@example.test", "bob@example.test", subject, ""))
+				return w.Close()
+			}
+			if err := send("before", nil); err != nil {
+				t.Fatalf("message before the change: %v", err)
+			}
+			if tc.during {
+				wantCode(t, send("during", tc.change), 530, "5.7.0")
+			} else {
+				if err := tc.change(e); err != nil {
+					t.Fatal(err)
+				}
+				wantCode(t, send("after", nil), 530, "5.7.0")
+			}
+			if q, err := e.st.ListQueue(ctx, 0); err != nil || len(q) != 1 {
+				t.Errorf("queue has %d messages (%v), want only the one sent before the change", len(q), err)
+			}
+		})
+	}
 }
 
 func TestHeaderRewrite(t *testing.T) {

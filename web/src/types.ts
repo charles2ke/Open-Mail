@@ -54,6 +54,18 @@ export interface SessionInfo {
   max_upload_bytes: number;
 }
 
+/** A browser signed in to the user's account. */
+export interface WebSession {
+  id: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  ip: string;
+  user_agent: string;
+  /** The session making the request. */
+  current: boolean;
+}
+
 export type SpecialUse = "inbox" | "drafts" | "sent" | "archive" | "junk" | "trash";
 
 export interface Mailbox {
@@ -319,6 +331,23 @@ export interface Overview {
   queue_pending: number;
   queue_deferred: number;
   ports: Record<string, number>;
+}
+
+export interface AuditEntry {
+  id: number;
+  created_at: string;
+  /** Who acted; for a failed sign-in, the account that was tried. */
+  actor: string;
+  action: string;
+  target: string;
+  remote: string;
+  source: "web" | "imap" | "smtp" | "cli" | "system";
+  detail: string;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  more: boolean;
 }
 
 export interface UndoMove {

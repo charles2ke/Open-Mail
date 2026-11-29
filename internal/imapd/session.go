@@ -36,7 +36,15 @@ type session struct {
 	closed bool
 	user   *store.User
 	view   *mailboxView
+
+	// recheck asks watchUser to validate the login now.
+	recheck chan struct{}
 }
+
+// userCheckInterval bounds how long a session outlives an account change
+// that this server is not notified of, such as a password reset with the
+// command-line tool. Changes made through the server end sessions at once.
+var userCheckInterval = 30 * time.Second
 
 var (
 	_ imapserver.SessionIMAP4rev2   = (*session)(nil)
@@ -51,6 +59,9 @@ func (s *session) Close() error {
 	}
 	s.closed = true
 	s.releaseView()
+	if s.user != nil {
+		s.srv.removeLogin(s, s.user.ID)
+	}
 	s.cancel()
 	s.srv.sessions.Done()
 	return nil
@@ -64,7 +75,7 @@ func (s *session) releaseView() {
 }
 
 func (s *session) Login(username, password string) error {
-	u, err := s.srv.opts.Auth.Login(s.ctx, s.remote, username, password)
+	u, err := s.srv.opts.Auth.Login(s.ctx, store.SourceIMAP, s.remote, username, password)
 	if errors.Is(err, auth.ErrThrottled) {
 		s.srv.log.Warn("imap: login throttled", "user", username, "remote", s.remote)
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable,
@@ -85,8 +96,45 @@ func (s *session) Login(username, password string) error {
 	s.mu.Lock()
 	s.user = u
 	s.mu.Unlock()
+	s.srv.addLogin(s, u.ID)
+	// Check once right away: the account may have changed while the
+	// password was being verified, before addLogin.
+	select {
+	case s.recheck <- struct{}{}:
+	default:
+	}
+	s.srv.sessions.Add(1)
+	go s.watchUser(u)
 	s.srv.log.Debug("imap: login", "user", u.Email, "remote", s.remote)
 	return nil
+}
+
+// watchUser ends the session once its login is no longer valid: the
+// account was deleted or disabled, or its password changed.
+func (s *session) watchUser(u *store.User) {
+	defer s.srv.sessions.Done()
+	t := time.NewTicker(userCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+		case <-s.recheck:
+		}
+		err := s.srv.st.RecheckUser(s.ctx, u)
+		if err == nil || s.ctx.Err() != nil {
+			continue
+		}
+		if !errors.Is(err, store.ErrInvalidCredentials) {
+			s.srv.log.Warn("imap: checking login failed", "user", u.Email, "err", err)
+			continue
+		}
+		s.srv.log.Info("imap: session revoked", "user", u.Email, "remote", s.remote)
+		s.cancel()
+		_ = s.conn.Bye("Session revoked, please log in again")
+		return
+	}
 }
 
 func (s *session) userID() int64 {

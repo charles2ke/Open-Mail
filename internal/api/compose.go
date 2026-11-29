@@ -230,7 +230,9 @@ func (a *API) getDraft(w http.ResponseWriter, r *http.Request, c *reqCtx) error 
 	cs.To, cs.Cc, cs.Bcc = nonNil(p.To), nonNil(p.Cc), nonNil(p.Bcc)
 	cs.Subject = p.Subject
 	if p.HTML != "" {
-		cs.HTML = email.BodyHTML(p.HTML)
+		// A draft can be stored by any IMAP client, so clean it like composed mail
+		// before the web composer puts it in the page.
+		cs.HTML = email.SanitizeComposedHTML(email.BodyHTML(p.HTML))
 	} else {
 		cs.HTML = email.TextToHTML(p.Text)
 	}

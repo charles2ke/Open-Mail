@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/charles2ke/TitoMail/internal/auth"
 	"github.com/charles2ke/TitoMail/internal/email"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
@@ -76,12 +77,12 @@ func checkOrigin(r *http.Request) error {
 }
 
 func (a *API) startSession(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	token, csrf, err := a.st.CreateSession(r.Context(), u.ID, sessionTTL, a.clientAddr(r), r.UserAgent())
+	token, csrf, err := a.st.CreateSession(r.Context(), u.ID, a.sessions, auth.RemoteIP(a.clientAddr(r)), r.UserAgent())
 	if err != nil {
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
-		Secure: a.opts.SecureCookies, SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds())})
+		Secure: a.secureCookies(r), SameSite: http.SameSiteLaxMode, MaxAge: int(a.sessions.Lifetime.Seconds())})
 	info, err := a.sessionInfo(r.Context(), u, csrf)
 	if err != nil {
 		return err
@@ -100,13 +101,14 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	u, err := a.auth.Login(r.Context(), a.clientAddr(r), req.Email, req.Password)
+	u, err := a.auth.Login(r.Context(), store.SourceWeb, a.clientAddr(r), req.Email, req.Password)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidCredentials) {
 			a.log.Info("web login failed", "remote", a.clientAddr(r), "user", req.Email)
 		}
 		return err
 	}
+	a.audit(r, u.Email, "login", "", "")
 	return a.startSession(w, r, u)
 }
 
@@ -114,8 +116,9 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 	if err := a.st.DeleteSession(r.Context(), c.token); err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "logout", "", "")
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true,
-		Secure: a.opts.SecureCookies, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+		Secure: a.secureCookies(r), SameSite: http.SameSiteLaxMode, MaxAge: -1})
 	return ok(w, map[string]bool{"ok": true})
 }
 
@@ -156,5 +159,6 @@ func (a *API) setup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a.log.Info("initial setup completed", "admin", u.Email)
+	a.audit(r, u.Email, "setup", email.DomainOf(addr), "created the first administrator")
 	return a.startSession(w, r, u)
 }

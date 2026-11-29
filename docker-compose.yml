@@ -10,6 +10,15 @@ services:
     build: .
     image: titomail
     restart: unless-stopped
+    # The server runs as an unprivileged user and only writes to /data and
+    # /tmp. Docker lets it bind ports below 1024 without any capabilities.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       TITOMAIL_HOSTNAME: mail.example.com
       TITOMAIL_ACME: "true"
@@ -17,14 +26,16 @@ services:
       TITOMAIL_HTTPS_ADDR: ":443"
       TITOMAIL_SUBMISSIONS_ADDR: ":465"
       TITOMAIL_IMAPS_ADDR: ":993"
-      # Create the first administrator instead of using the setup link:
+      # Create the first administrator instead of using the setup link. The
+      # *_FILE variants read a password from a file, such as a secret, so it
+      # doesn't appear in the container's environment:
       # TITOMAIL_ADMIN_EMAIL: you@example.com
-      # TITOMAIL_ADMIN_PASSWORD: a long password
+      # TITOMAIL_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
       #
       # If your provider blocks outbound port 25, send through a smarthost:
       # TITOMAIL_RELAY_HOST: smtp.relay.example
       # TITOMAIL_RELAY_USERNAME: user
-      # TITOMAIL_RELAY_PASSWORD: secret
+      # TITOMAIL_RELAY_PASSWORD_FILE: /run/secrets/relay_password
     ports:
       - "25:25"     # incoming mail (MX)
       - "80:80"     # HTTP: redirects to HTTPS, ACME challenges, autoconfig

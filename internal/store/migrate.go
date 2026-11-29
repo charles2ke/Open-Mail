@@ -238,7 +238,25 @@ WHERE user_id IS NOT NULL AND sent_copy_id > 0
 		AND (r.status != 'pending' OR r.attempts != 0 OR r.last_attempt_at != 0));
 `
 
-var migrations = []string{schemaV1, schemaV2}
+const schemaV3 = `
+CREATE TABLE audit_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	created_at INTEGER NOT NULL,
+	actor TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target TEXT NOT NULL DEFAULT '',
+	remote TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX audit_log_created ON audit_log(created_at);
+-- The inbound verdict of mail from the internet whose local delivery is
+-- retried from the queue.
+ALTER TABLE queue ADD COLUMN spam INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queue ADD COLUMN sender_verified INTEGER NOT NULL DEFAULT 0;
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

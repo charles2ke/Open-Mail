@@ -5,6 +5,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"runtime"
@@ -161,10 +162,19 @@ func ClientKey(remote string) string {
 	return ip.String()
 }
 
+// RemoteIP returns the address of a remote "ip:port" or bare IP.
+func RemoteIP(remote string) string {
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		return h
+	}
+	return remote
+}
+
 // Login verifies credentials for a client connecting from remote (an
-// "ip:port" or bare IP). It returns store.ErrInvalidCredentials or
-// ErrThrottled on failure.
-func (a *Authenticator) Login(ctx context.Context, remote, username, password string) (*store.User, error) {
+// "ip:port" or bare IP) through source, one of the store.Source constants.
+// It returns store.ErrInvalidCredentials or ErrThrottled on failure. Failed
+// attempts on existing accounts are recorded in the audit log.
+func (a *Authenticator) Login(ctx context.Context, source, remote, username, password string) (*store.User, error) {
 	ipKey := ClientKey(remote)
 	// The account limit is keyed on the address the store looks up, so that
 	// every spelling of a username that reaches an account shares it.
@@ -184,6 +194,7 @@ func (a *Authenticator) Login(ctx context.Context, remote, username, password st
 	u, err := a.check(ctx, login, password)
 	if errors.Is(err, store.ErrInvalidCredentials) {
 		failed = true
+		a.auditFailure(ctx, source, remote, login)
 		return nil, err
 	}
 	if err != nil {
@@ -191,6 +202,26 @@ func (a *Authenticator) Login(ctx context.Context, remote, username, password st
 	}
 	a.byLogin.Reset(login)
 	return u, nil
+}
+
+// auditFailure records a failed attempt on an existing account. Attempts on
+// addresses without an account are only logged by the caller, so that
+// guessing addresses cannot fill the audit log.
+func (a *Authenticator) auditFailure(ctx context.Context, source, remote, login string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	u, err := a.st.UserByEmail(ctx, login)
+	if err != nil {
+		return
+	}
+	detail := "wrong password"
+	if u.Disabled {
+		detail = "account disabled"
+	}
+	if err := a.st.AddAudit(ctx, store.AuditEntry{Actor: u.Email, Action: "login.failed",
+		Remote: RemoteIP(remote), Source: source, Detail: detail}); err != nil {
+		slog.Error("audit: recording failed login", "user", u.Email, "err", err)
+	}
 }
 
 // check verifies a password, waiting while too many checks are running.
