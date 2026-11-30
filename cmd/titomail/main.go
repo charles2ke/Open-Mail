@@ -11,12 +11,15 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"golang.org/x/term"
 
@@ -41,10 +44,13 @@ Usage:
   titomail domain add <domain>      add a mail domain and print its DNS records
   titomail domain list              list mail domains
   titomail dns <domain>             print the DNS records a domain needs
+  titomail backup <file>            write a consistent copy of the database
+  titomail healthcheck              check that the server is ready (--url)
   titomail version                  print the version
 
 Administration commands accept --data-dir (env TITOMAIL_DATA_DIR) and read
 passwords from TITOMAIL_PASSWORD, standard input or an interactive prompt.
+They are recorded in the audit log.
 `
 
 func main() {
@@ -80,6 +86,10 @@ func run(args []string, out io.Writer) error {
 		return domainList(args, out)
 	case "dns ":
 		return dnsCmd(args, out)
+	case "backup ":
+		return backupCmd(args, out)
+	case "healthcheck ":
+		return healthcheck(args, out)
 	case "version ":
 		fmt.Fprintln(out, version)
 		return nil
@@ -100,7 +110,12 @@ func serve(args []string) error {
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return fmt.Errorf("invalid log-level %q", cfg.LogLevel)
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	var handler slog.Handler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+	if cfg.LogFormat == "json" {
+		handler = slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+	}
+	logger := slog.New(handler)
+	slog.SetDefault(logger)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return server.Run(ctx, server.Options{Config: cfg, Static: web.Dist(), Version: version, Logger: logger})
@@ -148,6 +163,19 @@ func openStore(cfg *config.Config) (*store.Store, error) {
 		return nil, fmt.Errorf("data directory %s: %w", cfg.DataDir, err)
 	}
 	return server.OpenStore(cfg.DataDir)
+}
+
+// audit records an administration command in the audit log. The actor is
+// the operating system account that ran it.
+func audit(st *store.Store, action, target, detail string) {
+	actor := ""
+	if u, err := user.Current(); err == nil {
+		actor = u.Username
+	}
+	if err := st.AddAudit(context.Background(), store.AuditEntry{Actor: actor, Action: action, Target: target,
+		Source: store.SourceCLI, Detail: detail}); err != nil {
+		fmt.Fprintln(os.Stderr, "titomail: recording the audit log:", err)
+	}
 }
 
 func readPassword() (string, error) {
@@ -213,6 +241,9 @@ func userAdd(args []string, out io.Writer) error {
 	role := "user"
 	if u.IsAdmin {
 		role = "administrator"
+		audit(st, "user.create", u.Email, "administrator")
+	} else {
+		audit(st, "user.create", u.Email, "")
 	}
 	fmt.Fprintf(out, "Created %s %s\n", role, u.Email)
 	return nil
@@ -241,9 +272,10 @@ func userPasswd(args []string, out io.Writer) error {
 	if err := st.SetPassword(ctx, u.ID, pw); err != nil {
 		return err
 	}
-	if err := st.DeleteUserSessions(ctx, u.ID, ""); err != nil {
+	if _, err := st.DeleteUserSessions(ctx, u.ID, ""); err != nil {
 		return err
 	}
+	audit(st, "user.update", u.Email, "password reset")
 	fmt.Fprintf(out, "Password changed for %s; existing web sessions were signed out\n", u.Email)
 	return nil
 }
@@ -309,6 +341,7 @@ func domainAdd(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	audit(st, "domain.create", d.Name, "")
 	fmt.Fprintf(out, "Added domain %s.\n\n", d.Name)
 	return printDNS(out, d, cfg)
 }
@@ -378,4 +411,76 @@ func portOf(addr string) int {
 	}
 	n, _ := strconv.Atoi(p)
 	return n
+}
+
+// backupCmd writes a consistent copy of the database while the server may
+// be running. Restore by stopping the server and replacing titomail.db.
+func backupCmd(args []string, out io.Writer) error {
+	fs, cfg := adminFlags("backup")
+	pos, err := parse(fs, args, 1, "[flags] <file>")
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Backup(context.Background(), pos[0]); err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	audit(st, "backup", pos[0], "")
+	fmt.Fprintf(out, "Wrote a copy of the database to %s\n", pos[0])
+	return nil
+}
+
+// healthcheck checks that a local server is ready to serve requests, for
+// container health checks. It exits with an error if it is not.
+func healthcheck(args []string, out io.Writer) error {
+	cfg := config.Default()
+	config.Register(flag.NewFlagSet("", flag.ContinueOnError), &cfg)
+	fs := flag.NewFlagSet("titomail healthcheck", flag.ContinueOnError)
+	url := fs.String("url", "", "readiness URL (default: /readyz on the HTTP listener, env TITOMAIL_HTTP_ADDR)")
+	timeout := fs.Duration("timeout", 5*time.Second, "how long to wait for an answer")
+	if _, err := parse(fs, args, 0, "[flags]"); err != nil {
+		return err
+	}
+	if *url == "" {
+		u, err := readyURL(cfg.HTTPAddr)
+		if err != nil {
+			return err
+		}
+		*url = u
+	}
+	client := &http.Client{Timeout: *timeout}
+	resp, err := client.Get(*url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s: %s", *url, resp.Status, strings.TrimSpace(string(body)))
+	}
+	fmt.Fprintln(out, "ok")
+	return nil
+}
+
+// readyURL returns the readiness URL of a server whose HTTP listener has
+// the address addr.
+func readyURL(addr string) (string, error) {
+	if addr == "" {
+		return "", errors.New("the HTTP listener is disabled; pass --url")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("http-addr %q: %w", addr, err)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/readyz", nil
 }

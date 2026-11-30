@@ -75,6 +75,9 @@ func (h *Hub) Subscribe(userID int64) (*Sub, func()) {
 }
 
 func (s *Sub) add(c store.Change) {
+	if c.Kind == store.UserChanged {
+		return
+	}
 	s.mu.Lock()
 	switch c.Kind {
 	case store.MailboxesChanged:

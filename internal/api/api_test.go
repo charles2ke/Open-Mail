@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -847,5 +848,493 @@ func TestEventStream(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestEventStreamIdleSessionExpires(t *testing.T) {
+	oldPing := ssePing
+	ssePing = 100 * time.Millisecond
+	t.Cleanup(func() { ssePing = oldPing })
+
+	e := newEnv(t, Options{SessionLifetime: time.Hour, SessionIdleTimeout: 65 * time.Second})
+	alice := e.user("alice@example.test", false)
+	c := e.login("alice@example.test")
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	resp := c.stream(ctx, e.srv.URL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("event stream: %d", resp.StatusCode)
+	}
+	r := bufio.NewReader(resp.Body)
+	for range 3 {
+		if _, err := r.ReadString('\n'); err != nil {
+			t.Fatalf("reading stream greeting: %v", err)
+		}
+	}
+	var id string
+	if err := e.st.DB().QueryRow(`SELECT id FROM sessions WHERE user_id = ?`, alice.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.DB().Exec(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, time.Now().Unix()-61, id); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("idle stream did not end with logout: %v", err)
+		}
+		if strings.TrimSpace(line) == "event: logout" {
+			break
+		}
+	}
+}
+
+func TestDraftHTMLIsSanitized(t *testing.T) {
+	e := newEnv(t, Options{})
+	u := e.user("alice@example.test", false)
+	c := e.login("alice@example.test")
+	ctx := context.Background()
+	drafts, err := e.st.MailboxBySpecial(ctx, u.ID, store.SpecialDrafts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Any IMAP client can store a draft, so its HTML cannot be trusted.
+	raw := strings.ReplaceAll(`From: alice@example.test
+To: bob@remote.test
+Subject: plans
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Hi <b>Bob</b>, <a href="https://example.com/">see this</a></p>
+<meta http-equiv="refresh" content="0;url=https://evil.test/">
+<img src="x" onerror="alert(1)"><script>alert(2)</script><style>p{color:red}</style>
+<a href="javascript:alert(3)">click</a><form action="https://evil.test/"><input name="password"></form>
+<div class="tm_quote"><div>On Monday, Bob wrote:</div><blockquote>Earlier</blockquote></div></body></html>
+`, "\n", "\r\n")
+	m, err := e.st.InsertMessage(ctx, store.NewMessage{UserID: u.ID, MailboxID: drafts.ID, Raw: []byte(raw),
+		Flags: []string{store.FlagDraft, store.FlagSeen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cs composeState
+	c.must("GET", fmt.Sprintf("/api/drafts/%d", m.ID), nil, &cs)
+	for _, bad := range []string{"<meta", "refresh", "onerror", "<script", "alert(", "<style", "javascript:", "<form", "<input"} {
+		if strings.Contains(cs.HTML, bad) {
+			t.Errorf("draft HTML contains %q: %s", bad, cs.HTML)
+		}
+	}
+	for _, good := range []string{"<b>Bob</b>", `href="https://example.com/"`, `<div class="tm_quote">`, "<blockquote>Earlier</blockquote>"} {
+		if !strings.Contains(cs.HTML, good) {
+			t.Errorf("draft HTML lost %q: %s", good, cs.HTML)
+		}
+	}
+}
+
+func TestAttachmentsAreSandboxed(t *testing.T) {
+	e := newEnv(t, Options{})
+	u := e.user("alice@example.test", false)
+	c := e.login("alice@example.test")
+	m := deliver(t, e, u, `From: x@remote.test
+To: alice@example.test
+Subject: files
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain
+
+see attached
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="report.pdf"
+
+%PDF-1.4
+--b
+Content-Type: text/html
+Content-Disposition: attachment; filename="page.html"
+
+<script>alert(1)</script>
+--b--
+`)
+	var mv struct {
+		Attachments []email.Attachment `json:"attachments"`
+	}
+	c.must("GET", fmt.Sprintf("/api/messages/%d", m.ID), nil, &mv)
+	if len(mv.Attachments) != 2 {
+		t.Fatalf("attachments: %+v", mv.Attachments)
+	}
+	wantType := map[string]string{"report.pdf": "application/pdf", "page.html": "application/octet-stream"}
+	for _, att := range mv.Attachments {
+		resp := c.request("GET", fmt.Sprintf("/api/messages/%d/attachments/%s", m.ID, att.PartID), nil, "")
+		resp.Body.Close()
+		csp := resp.Header.Get("Content-Security-Policy")
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != wantType[att.Filename] ||
+			!strings.HasPrefix(csp, "sandbox;") || !strings.Contains(csp, "default-src 'none'") {
+			t.Errorf("%s: status %d, type %q, CSP %q", att.Filename, resp.StatusCode, resp.Header.Get("Content-Type"), csp)
+		}
+	}
+}
+
+func TestTrustedProxyCookiesAndHSTS(t *testing.T) {
+	// login signs in through a proxy that appends the client address to the
+	// X-Forwarded-For line the client sent itself.
+	login := func(t *testing.T, e *env) (*http.Response, *http.Cookie) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", e.srv.URL+"/api/login", strings.NewReader(`{"email":"alice@example.test","password":"correct horse"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Add("X-Forwarded-For", "203.0.113.9")
+		req.Header.Add("X-Forwarded-For", "198.51.100.7, 192.0.2.44")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("login: status %d", resp.StatusCode)
+		}
+		for _, ck := range resp.Cookies() {
+			if ck.Name == sessionCookie {
+				return resp, ck
+			}
+		}
+		t.Fatal("no session cookie")
+		return nil, nil
+	}
+	sessionIP := func(t *testing.T, e *env, ck *http.Cookie) string {
+		t.Helper()
+		req, _ := http.NewRequest("GET", e.srv.URL+"/api/account/sessions", nil)
+		req.AddCookie(&http.Cookie{Name: ck.Name, Value: ck.Value})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var list []store.SessionInfo
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list) != 1 {
+			t.Fatalf("sessions: %+v %v", list, err)
+		}
+		return list[0].IP
+	}
+
+	t.Run("trusted", func(t *testing.T) {
+		e := newEnv(t, Options{TrustProxy: true, SessionLifetime: time.Hour})
+		e.user("alice@example.test", false)
+		resp, ck := login(t, e)
+		if !ck.Secure || !ck.HttpOnly || ck.MaxAge != 3600 {
+			t.Errorf("session cookie: %+v", ck)
+		}
+		if h := resp.Header.Get("Strict-Transport-Security"); h != "max-age=31536000" {
+			t.Errorf("HSTS: %q", h)
+		}
+		if ip := sessionIP(t, e, ck); ip != "192.0.2.44" {
+			t.Errorf("session address %q, want the one the proxy added", ip)
+		}
+	})
+	t.Run("untrusted", func(t *testing.T) {
+		e := newEnv(t, Options{})
+		e.user("alice@example.test", false)
+		resp, ck := login(t, e)
+		if ck.Secure || ck.MaxAge != 30*24*3600 {
+			t.Errorf("session cookie: %+v", ck)
+		}
+		if h := resp.Header.Get("Strict-Transport-Security"); h != "" {
+			t.Errorf("HSTS over plain HTTP: %q", h)
+		}
+		if ip := sessionIP(t, e, ck); ip != "127.0.0.1" {
+			t.Errorf("session address %q, want the connection's", ip)
+		}
+	})
+}
+
+func TestHSTS(t *testing.T) {
+	const base = "max-age=31536000"
+	for host, want := range map[string]string{
+		"mail.example.com":        base + "; includeSubDomains",
+		"Mail.Example.co.uk:8443": base + "; includeSubDomains",
+		"mail.example.com.":       base + "; includeSubDomains",
+		"example.com":             base,
+		"example.co.uk:443":       base,
+		"192.0.2.1:443":           base,
+		"[2001:db8::1]:443":       base,
+		"[2001:db8::1]":           base,
+		"localhost:8080":          base,
+	} {
+		if got := hsts(host); got != want {
+			t.Errorf("hsts(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+// stream opens the client's event stream on the server at url.
+func (c *client) stream(ctx context.Context, url string) *http.Response {
+	c.e.t.Helper()
+	req, _ := http.NewRequestWithContext(ctx, "GET", url+"/api/events", nil)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		c.e.t.Fatal(err)
+	}
+	c.e.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func TestEventStreamLimits(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.api.maxStreams = 1
+	e.user("alice@example.test", false)
+	e.user("bob@example.test", false)
+	alice, bob := e.login("alice@example.test"), e.login("bob@example.test")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	first := alice.stream(ctx, e.srv.URL)
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("first stream: %d", first.StatusCode)
+	}
+	if resp := alice.stream(ctx, e.srv.URL); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("stream over the limit: %d", resp.StatusCode)
+	}
+	if resp := bob.stream(ctx, e.srv.URL); resp.StatusCode != http.StatusOK {
+		t.Fatalf("other user's stream: %d", resp.StatusCode)
+	}
+	// Closing a stream frees its place.
+	first.Body.Close()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		resp := alice.stream(ctx, e.srv.URL)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stream after closing the first: %d", resp.StatusCode)
+		}
+	}
+}
+
+// sessions lists the user's web sessions and returns the ID of the one the
+// client uses.
+func (c *client) sessions() (list []store.SessionInfo, current string) {
+	c.e.t.Helper()
+	c.must("GET", "/api/account/sessions", nil, &list)
+	for _, s := range list {
+		if s.Current {
+			if current != "" {
+				c.e.t.Fatalf("two current sessions: %+v", list)
+			}
+			current = s.ID
+		}
+	}
+	if current == "" {
+		c.e.t.Fatalf("no current session: %+v", list)
+	}
+	return list, current
+}
+
+func TestSessionManagement(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.user("admin@example.test", true)
+	e.user("alice@example.test", false)
+	e.user("bob@example.test", false)
+	a1, a2, a3 := e.login("alice@example.test"), e.login("alice@example.test"), e.login("alice@example.test")
+	bob := e.login("bob@example.test")
+	aliceID := a1.userID()
+	signedOut := func(c *client) bool {
+		t.Helper()
+		code := c.do("GET", "/api/mailboxes", nil, nil)
+		if code != http.StatusOK && code != http.StatusUnauthorized {
+			t.Fatalf("GET /api/mailboxes: %d", code)
+		}
+		return code == http.StatusUnauthorized
+	}
+
+	list, cur1 := a1.sessions()
+	if len(list) != 3 || list[0].IP != "127.0.0.1" || list[0].UserAgent != "Go-http-client/1.1" || list[0].ExpiresAt.IsZero() {
+		t.Fatalf("sessions: %+v", list)
+	}
+	u, _ := url.Parse(e.srv.URL)
+	for _, ck := range a1.hc.Jar.Cookies(u) {
+		if ck.Name == sessionCookie && cur1 == ck.Value {
+			t.Fatal("the session list shows session tokens")
+		}
+	}
+	_, cur2 := a2.sessions()
+	if code := a1.do("DELETE", "/api/account/sessions/"+cur1, nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("revoking the current session: %d", code)
+	}
+	if code := bob.do("DELETE", "/api/account/sessions/"+cur2, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("revoking another user's session: %d", code)
+	}
+	if signedOut(a2) {
+		t.Fatal("another user ended the session")
+	}
+	a1.must("DELETE", "/api/account/sessions/"+cur2, nil, nil)
+	if !signedOut(a2) || signedOut(a3) {
+		t.Fatal("revoking one session")
+	}
+	var ended struct {
+		Ended int64 `json:"ended"`
+	}
+	a1.must("DELETE", "/api/account/sessions", nil, &ended)
+	if ended.Ended != 1 || !signedOut(a3) || signedOut(a1) {
+		t.Fatalf("revoking other sessions ended %d", ended.Ended)
+	}
+	if list, _ := a1.sessions(); len(list) != 1 {
+		t.Fatalf("sessions left: %+v", list)
+	}
+
+	// An administrator can sign a user out everywhere. Signing themselves
+	// out keeps the session they use.
+	admin1, admin2 := e.login("admin@example.test"), e.login("admin@example.test")
+	a4 := e.login("alice@example.test")
+	if code := bob.do("POST", fmt.Sprintf("/api/admin/users/%d/signout", aliceID), nil, nil); code != http.StatusForbidden {
+		t.Fatalf("non-admin signing out a user: %d", code)
+	}
+	admin1.must("POST", fmt.Sprintf("/api/admin/users/%d/signout", aliceID), nil, &ended)
+	if ended.Ended != 2 || !signedOut(a1) || !signedOut(a4) || signedOut(bob) {
+		t.Fatalf("signing out a user ended %d sessions", ended.Ended)
+	}
+	admin1.must("POST", fmt.Sprintf("/api/admin/users/%d/signout", admin1.userID()), nil, &ended)
+	if ended.Ended != 1 || signedOut(admin1) || !signedOut(admin2) {
+		t.Fatalf("signing out yourself ended %d sessions", ended.Ended)
+	}
+	if code := admin1.do("POST", "/api/admin/users/9999/signout", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("signing out a missing user: %d", code)
+	}
+}
+
+func TestAuditLog(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.user("admin@example.test", true)
+	e.user("alice@example.test", false)
+	// Failed sign-ins are recorded for existing accounts only, so that
+	// guessing addresses cannot fill the log.
+	for _, addr := range []string{"alice@example.test", "nobody@example.test"} {
+		if code := e.client().do("POST", "/api/login", map[string]string{"email": addr, "password": "wrong"}, nil); code != http.StatusUnauthorized {
+			t.Fatalf("login with a wrong password: %d", code)
+		}
+	}
+	admin, alice := e.login("admin@example.test"), e.login("alice@example.test")
+	aliceID := alice.userID()
+	if code := alice.do("GET", "/api/admin/audit", nil, nil); code != http.StatusForbidden {
+		t.Fatalf("non-admin reading the audit log: %d", code)
+	}
+	var carol store.User
+	admin.must("POST", "/api/admin/users", map[string]any{"email": "carol@example.test", "password": "correct horse"}, &carol)
+	admin.must("PATCH", fmt.Sprintf("/api/admin/users/%d", carol.ID), map[string]any{"disabled": true, "quota_bytes": 1000}, nil)
+	admin.must("POST", fmt.Sprintf("/api/admin/users/%d/signout", aliceID), nil, nil)
+	admin.must("DELETE", fmt.Sprintf("/api/admin/users/%d", carol.ID), nil, nil)
+
+	type page struct {
+		Entries []store.AuditEntry `json:"entries"`
+		More    bool               `json:"more"`
+	}
+	var all page
+	admin.must("GET", "/api/admin/audit", nil, &all)
+	var got []string
+	for _, en := range all.Entries {
+		got = append(got, strings.Join([]string{en.Action, en.Actor, en.Target, en.Detail}, "|"))
+		if en.Source != store.SourceWeb || en.Remote != "127.0.0.1" || en.CreatedAt.IsZero() {
+			t.Errorf("entry %+v", en)
+		}
+	}
+	want := []string{
+		"user.delete|admin@example.test|carol@example.test|",
+		"user.signout|admin@example.test|alice@example.test|ended 1 session",
+		"user.update|admin@example.test|carol@example.test|account disabled, quota changed from 0 to 1000 bytes",
+		"user.create|admin@example.test|carol@example.test|",
+		"login|alice@example.test||",
+		"login|admin@example.test||",
+		"login.failed|alice@example.test||wrong password",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") || all.More {
+		t.Fatalf("audit log:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	var found page
+	admin.must("GET", "/api/admin/audit?q=CAROL", nil, &found)
+	if len(found.Entries) != 3 || found.More {
+		t.Fatalf("search: %+v", found)
+	}
+	var p1, p2 page
+	admin.must("GET", "/api/admin/audit?limit=2", nil, &p1)
+	admin.must("GET", fmt.Sprintf("/api/admin/audit?limit=2&before=%d", p1.Entries[len(p1.Entries)-1].ID), nil, &p2)
+	if len(p1.Entries) != 2 || !p1.More || len(p2.Entries) != 2 || !p2.More ||
+		p1.Entries[0].ID != all.Entries[0].ID || p2.Entries[0].ID != all.Entries[2].ID {
+		t.Fatalf("paging: %+v then %+v", p1, p2)
+	}
+}
+
+func TestAdminPasswordResetAuditedBeforeLaterPatchFailure(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.user("admin@example.test", true)
+	alice := e.user("alice@example.test", false)
+	admin := e.login("admin@example.test")
+	other := e.login("alice@example.test")
+
+	path := fmt.Sprintf("/api/admin/users/%d", alice.ID)
+	if code := admin.do("PATCH", path, map[string]any{"password": "new password", "quota_bytes": -1}, nil); code != http.StatusBadRequest {
+		t.Fatalf("PATCH with invalid quota: %d", code)
+	}
+	if code := other.do("GET", "/api/mailboxes", nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("old session survived password reset: %d", code)
+	}
+	if code := e.client().do("POST", "/api/login", map[string]string{"email": alice.Email, "password": "new password"}, nil); code != http.StatusOK {
+		t.Fatalf("new password did not take effect: %d", code)
+	}
+	entries, _, err := e.st.ListAudit(context.Background(), store.AuditQuery{Search: "password reset", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Action != "user.update" || entries[0].Target != alice.Email ||
+		!strings.HasPrefix(entries[0].Detail, "password reset") {
+		t.Fatalf("password reset audit entries: %+v", entries)
+	}
+}
+
+func TestPasswordChangeRollsBackWhenAuditFails(t *testing.T) {
+	e := newEnv(t, Options{})
+	alice := e.user("alice@example.test", false)
+	adminUser := e.user("admin@example.test", true)
+	admin := e.login(adminUser.Email)
+	other := e.login(alice.Email)
+	if _, err := e.st.DB().Exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/admin/users/%d", alice.ID)
+	if code := admin.do("PATCH", path, map[string]any{"password": "new password"}, nil); code != http.StatusInternalServerError {
+		t.Fatalf("PATCH with failing audit: %d", code)
+	}
+	if code := other.do("GET", "/api/mailboxes", nil, nil); code != http.StatusOK {
+		t.Fatalf("existing session revoked despite failed audit transaction: %d", code)
+	}
+	if code := e.client().do("POST", "/api/login", map[string]string{"email": alice.Email, "password": "correct horse"}, nil); code != http.StatusOK {
+		t.Fatalf("password changed despite failed audit transaction: %d", code)
+	}
+}
+
+func TestReadyz(t *testing.T) {
+	e := newEnv(t, Options{})
+	get := func() (int, string) {
+		t.Helper()
+		resp, err := http.Get(e.srv.URL + "/readyz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	if code, body := get(); code != http.StatusOK || body != "ok\n" {
+		t.Fatalf("ready: %d %q", code, body)
+	}
+	e.api.Shutdown()
+	if code, body := get(); code != http.StatusServiceUnavailable || body != "shutting down\n" {
+		t.Fatalf("shutting down: %d %q", code, body)
+	}
+
+	e = newEnv(t, Options{})
+	e.st.Close()
+	if code, body := get(); code != http.StatusServiceUnavailable || body != "database unavailable\n" {
+		t.Fatalf("database closed: %d %q", code, body)
 	}
 }

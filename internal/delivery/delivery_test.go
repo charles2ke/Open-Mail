@@ -176,9 +176,13 @@ func TestVacationReply(t *testing.T) {
 
 	deliver := func(from, to, extra string) {
 		t.Helper()
-		if _, err := d.DeliverLocal(ctx, u, &Inbound{Raw: msg(from, to, "Question", extra, "hi"), MailFrom: from}); err != nil {
+		if _, err := d.DeliverLocal(ctx, u, &Inbound{Raw: msg(from, to, "Question", extra, "hi"), MailFrom: from, SenderVerified: true}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Senders that failed SPF and DKIM may be forged.
+	if _, err := d.DeliverLocal(ctx, u, &Inbound{Raw: msg("eve@other.test", "alice@example.test", "Cheap pills", "", "hi"), MailFrom: "eve@other.test"}); err != nil {
+		t.Fatal(err)
 	}
 	deliver("bob@other.test", "alice@example.test", "")
 	deliver("bob@other.test", "alice@example.test", "")                             // already answered
@@ -271,12 +275,19 @@ func selfSignedTLS(t *testing.T) *tls.Config {
 
 func startFakeMX(t *testing.T) (*fakeMX, int) {
 	t.Helper()
+	return startFakeMXWithTLS(t, selfSignedTLS(t))
+}
+
+// startFakeMXWithTLS starts a fake MX that offers STARTTLS with cfg, or
+// doesn't offer it if cfg is nil.
+func startFakeMXWithTLS(t *testing.T, cfg *tls.Config) (*fakeMX, int) {
+	t.Helper()
 	mx := &fakeMX{}
 	srv := gosmtp.NewServer(gosmtp.BackendFunc(func(c *gosmtp.Conn) (gosmtp.Session, error) {
 		return &fakeSession{mx: mx, conn: c}, nil
 	}))
 	srv.Domain = "mx.remote.test"
-	srv.TLSConfig = selfSignedTLS(t)
+	srv.TLSConfig = cfg
 	srv.ErrorLog = log.New(io.Discard, "", 0)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -308,7 +319,7 @@ func TestSendLocalRemoteBounceAndRetry(t *testing.T) {
 		ips: map[string][]net.IPAddr{"mx.remote.test": loopback},
 		txt: map[string][]string{"titomail._domainkey.example.test": {"v=DKIM1; k=rsa; p=" + pub}},
 	}
-	d := New(st, Options{Hostname: "mail.example.test", Resolver: res, OutboundPort: port})
+	d := New(st, Options{Hostname: "mail.example.test", Resolver: res, OutboundPort: port, AllowPrivateMX: true})
 
 	out := &email.Outgoing{
 		From:    alice.Address(),
@@ -401,6 +412,129 @@ func TestSendLocalRemoteBounceAndRetry(t *testing.T) {
 	}
 	if bounces[0].ThreadID != r.Sent.ThreadID {
 		t.Errorf("bounce thread %d, sent thread %d", bounces[0].ThreadID, r.Sent.ThreadID)
+	}
+}
+
+// sendOne queues a message from a new user to rcpt and runs the queue once.
+// It returns the queue entry, or nil once nothing is left to deliver.
+func sendOne(t *testing.T, opts Options, rcpt string) *store.QueueEntry {
+	t.Helper()
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	opts.Hostname = "mail.example.test"
+	d := New(st, opts)
+	r, err := d.Send(ctx, SendRequest{User: alice, Message: &email.Outgoing{From: alice.Address(),
+		To: []email.Address{{Address: rcpt}}, Subject: "hi", Text: "hello"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessQueue(ctx)
+	q, err := st.GetQueueEntry(ctx, r.QueueID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func TestRemoteDeliveryRefusesNonPublicAddresses(t *testing.T) {
+	ips := func(addrs ...string) []net.IPAddr {
+		var out []net.IPAddr
+		for _, a := range addrs {
+			out = append(out, net.IPAddr{IP: net.ParseIP(a)})
+		}
+		return out
+	}
+	res := &fakeResolver{
+		mx: map[string][]*net.MX{
+			"internal.test": {{Host: "mx1.internal.test.", Pref: 10}, {Host: "mx2.internal.test.", Pref: 20}},
+			"mixed.test":    {{Host: "mx.mixed.test.", Pref: 10}},
+		},
+		ips: map[string][]net.IPAddr{
+			"mx1.internal.test": ips("127.0.0.1", "::1", "10.1.2.3", "::ffff:192.168.1.1", "0.1.2.3"),
+			"mx2.internal.test": ips("169.254.169.254", "100.64.0.1", "fd00::1", "fe80::1", "224.0.0.1"),
+			"mx.mixed.test":     ips("172.16.0.1", "10.0.0.1", "198.51.100.7"),
+			"nomx.test":         ips("192.168.0.1"),
+		},
+	}
+	var mu sync.Mutex
+	var dialed []string
+	opts := Options{Resolver: res, Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dialed = append(dialed, addr)
+		return nil, errors.New("unreachable")
+	}}
+
+	for _, rcpt := range []string{"bob@internal.test", "bob@nomx.test"} {
+		q := sendOne(t, opts, rcpt)
+		if q == nil || q.Rcpts[0].Status != store.RcptPending || !strings.Contains(q.Rcpts[0].LastError, "no public address") {
+			t.Errorf("%s: queue entry %+v", rcpt, q)
+		}
+	}
+	// Private addresses don't use up the addresses tried per MX host.
+	sendOne(t, opts, "carol@mixed.test")
+	if strings.Join(dialed, ",") != "198.51.100.7:25" {
+		t.Errorf("dialed %v, want only the public address", dialed)
+	}
+
+	dialed = nil
+	opts.AllowPrivateMX = true
+	sendOne(t, opts, "bob@internal.test")
+	if len(dialed) == 0 || dialed[0] != "127.0.0.1:25" {
+		t.Errorf("with private addresses allowed, dialed %v", dialed)
+	}
+}
+
+func TestOutboundTLSPolicy(t *testing.T) {
+	serverTLS := selfSignedTLS(t)
+	leaf, err := x509.ParseCertificate(serverTLS.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+
+	for _, tc := range []struct {
+		name      string
+		serverTLS *tls.Config
+		opts      Options
+		delivered bool
+		tls       bool
+		err       string
+	}{
+		{name: "opportunistic without STARTTLS", opts: Options{OutboundTLS: TLSOpportunistic}, delivered: true},
+		{name: "opportunistic with an unverifiable certificate", serverTLS: serverTLS, opts: Options{OutboundTLS: TLSOpportunistic}, delivered: true, tls: true},
+		{name: "require without STARTTLS", opts: Options{OutboundTLS: TLSRequire}, err: "does not offer STARTTLS"},
+		{name: "require with an unverifiable certificate", serverTLS: serverTLS, opts: Options{OutboundTLS: TLSRequire}, delivered: true, tls: true},
+		{name: "verify with an unverifiable certificate", serverTLS: serverTLS, opts: Options{OutboundTLS: TLSVerify}, err: "certificate"},
+		{name: "verify with a trusted certificate", serverTLS: serverTLS,
+			opts: Options{OutboundTLS: TLSVerify, MXTLSConfig: &tls.Config{RootCAs: roots}}, delivered: true, tls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mx, port := startFakeMXWithTLS(t, tc.serverTLS)
+			tc.opts.OutboundPort = port
+			tc.opts.AllowPrivateMX = true
+			tc.opts.Resolver = &fakeResolver{
+				mx:  map[string][]*net.MX{"remote.test": {{Host: "mx.remote.test.", Pref: 10}}},
+				ips: map[string][]net.IPAddr{"mx.remote.test": {{IP: net.ParseIP("127.0.0.1")}}},
+			}
+			q := sendOne(t, tc.opts, "carol@remote.test")
+			mx.mu.Lock()
+			received := append([]fakeDelivery(nil), mx.received...)
+			mx.mu.Unlock()
+			if tc.delivered {
+				if q != nil || len(received) != 1 || received[0].tls != tc.tls {
+					t.Fatalf("queue entry %+v, received %d messages (tls %v)", q, len(received), len(received) > 0 && received[0].tls)
+				}
+				return
+			}
+			if len(received) != 0 || q == nil || q.Rcpts[0].Status != store.RcptPending || !strings.Contains(q.Rcpts[0].LastError, tc.err) {
+				t.Fatalf("received %d messages, queue entry %+v", len(received), q)
+			}
+		})
 	}
 }
 

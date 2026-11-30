@@ -61,6 +61,7 @@ type Server struct {
 	mu       sync.Mutex
 	closed   bool
 	selected map[int64]map[*mailboxView]struct{} // mailbox ID -> views
+	users    map[int64]map[*session]struct{}     // user ID -> logged-in sessions
 	sessions sync.WaitGroup
 }
 
@@ -90,6 +91,7 @@ func New(st *store.Store, opts Options) *Server {
 		ctx:      ctx,
 		cancel:   cancel,
 		selected: make(map[int64]map[*mailboxView]struct{}),
+		users:    make(map[int64]map[*session]struct{}),
 	}
 	s.imap = imapserver.New(&imapserver.Options{
 		NewSession: s.newSession,
@@ -170,7 +172,7 @@ func (s *Server) newSession(conn *imapserver.Conn) (imapserver.Session, *imapser
 	s.sessions.Add(1)
 	s.mu.Unlock()
 	ctx, cancel := context.WithCancel(s.ctx)
-	sess := &session{srv: s, conn: conn, ctx: ctx, cancel: cancel}
+	sess := &session{srv: s, conn: conn, ctx: ctx, cancel: cancel, recheck: make(chan struct{}, 1)}
 	if nc := conn.NetConn(); nc != nil {
 		sess.remote = nc.RemoteAddr().String()
 	}
@@ -202,6 +204,29 @@ func (s *Server) unregister(v *mailboxView) {
 	}
 }
 
+// addLogin makes sess re-validate its user on store.UserChanged.
+func (s *Server) addLogin(sess *session, userID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.users[userID]
+	if m == nil {
+		m = make(map[*session]struct{})
+		s.users[userID] = m
+	}
+	m[sess] = struct{}{}
+}
+
+func (s *Server) removeLogin(sess *session, userID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.users[userID]; m != nil {
+		delete(m, sess)
+		if len(m) == 0 {
+			delete(s.users, userID)
+		}
+	}
+}
+
 // onChange is the store change listener. It runs synchronously while the
 // store holds its write lock, so it must be fast and must not call into
 // the store.
@@ -221,6 +246,16 @@ func (s *Server) onChange(c store.Change) {
 				if v.userID == c.UserID {
 					v.markRecheck()
 				}
+			}
+		}
+		s.mu.Unlock()
+		return
+	case store.UserChanged:
+		s.mu.Lock()
+		for sess := range s.users[c.UserID] {
+			select {
+			case sess.recheck <- struct{}{}:
+			default:
 			}
 		}
 		s.mu.Unlock()

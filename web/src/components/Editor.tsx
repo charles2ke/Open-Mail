@@ -14,7 +14,7 @@ import {
   Underline,
   Undo2,
 } from "lucide-react";
-import { escapeHTML } from "../util";
+import { escapeHTML, sanitizeEditorHTML } from "../util";
 import { useDialogs } from "./Dialog";
 
 export interface EditorHandle {
@@ -52,7 +52,7 @@ export function Editor({ ref, initialHTML, onChange, onFiles, onKeyDown, showToo
 
   useLayoutEffect(() => {
     const div = el.current!;
-    div.innerHTML = initialHTML;
+    div.innerHTML = sanitizeEditorHTML(initialHTML);
     if (autoFocus) {
       div.focus();
       // Put the caret at the start, above the signature and quote.
@@ -73,7 +73,7 @@ export function Editor({ ref, initialHTML, onChange, onFiles, onKeyDown, showToo
     html: () => el.current?.innerHTML ?? "",
     append: (html: string) => {
       if (!el.current) return;
-      el.current.insertAdjacentHTML("beforeend", html);
+      el.current.insertAdjacentHTML("beforeend", sanitizeEditorHTML(html));
       onChange();
     },
   }));

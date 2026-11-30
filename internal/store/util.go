@@ -5,12 +5,24 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"strings"
+	"unicode/utf8"
 )
 
 func base64Std(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
 func isUniqueErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// truncate shortens s to at most n bytes without splitting a UTF-8 sequence.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // escapeLike escapes LIKE wildcards; use with ESCAPE '\'.

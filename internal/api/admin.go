@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ func (a *API) adminCreateDomain(w http.ResponseWriter, r *http.Request, c *reqCt
 	if err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "domain.create", d.Name, "")
 	return writeJSON(w, http.StatusCreated, d)
 }
 
@@ -80,9 +82,14 @@ func (a *API) adminDeleteDomain(w http.ResponseWriter, r *http.Request, c *reqCt
 	if err != nil {
 		return err
 	}
+	d, err := a.st.GetDomain(r.Context(), id)
+	if err != nil {
+		return err
+	}
 	if err := a.st.DeleteDomain(r.Context(), id); err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "domain.delete", d.Name, "")
 	return ok(w, map[string]bool{"ok": true})
 }
 
@@ -273,6 +280,11 @@ func (a *API) adminCreateUser(w http.ResponseWriter, r *http.Request, c *reqCtx)
 	if err != nil {
 		return err
 	}
+	detail := ""
+	if u.IsAdmin {
+		detail = "administrator"
+	}
+	a.audit(r, c.user.Email, "user.create", u.Email, detail)
 	return writeJSON(w, http.StatusCreated, u)
 }
 
@@ -295,28 +307,77 @@ func (a *API) adminUpdateUser(w http.ResponseWriter, r *http.Request, c *reqCtx)
 		return badRequest("you cannot remove your own administrator access or disable your own account")
 	}
 	ctx := r.Context()
+	old, err := a.st.GetUser(ctx, id)
+	if err != nil {
+		return err
+	}
 	if req.Password != nil {
-		if err := a.st.SetPassword(ctx, id, *req.Password); err != nil {
+		var auditEntry store.AuditEntry
+		_, err := a.st.SetPasswordAndRevokeSessions(ctx, id, *req.Password, "", func(ended int64) store.AuditEntry {
+			auditEntry = a.auditEntry(r, c.user.Email, "user.update", old.Email, "password reset, "+signedOut(ended))
+			return auditEntry
+		})
+		if err != nil {
 			return err
 		}
-		if err := a.st.DeleteUserSessions(ctx, id, ""); err != nil {
-			return err
-		}
+		a.logAudit(auditEntry)
 	}
 	if err := a.st.UpdateUser(ctx, id, store.UserUpdate{DisplayName: req.DisplayName, IsAdmin: req.IsAdmin,
 		Disabled: req.Disabled, QuotaBytes: req.QuotaBytes}); err != nil {
 		return err
 	}
-	if req.Disabled != nil && *req.Disabled {
-		if err := a.st.DeleteUserSessions(ctx, id, ""); err != nil {
-			return err
-		}
-	}
 	u, err := a.st.GetUser(ctx, id)
 	if err != nil {
 		return err
 	}
+	if changes := userChanges(old, u, false); changes != "" {
+		a.audit(r, c.user.Email, "user.update", u.Email, changes)
+	}
 	return ok(w, u)
+}
+
+// userChanges describes an account update for the audit log.
+func userChanges(old, u *store.User, password bool) string {
+	var out []string
+	if password {
+		out = append(out, "password reset")
+	}
+	if u.IsAdmin != old.IsAdmin {
+		out = append(out, map[bool]string{true: "administrator access granted", false: "administrator access removed"}[u.IsAdmin])
+	}
+	if u.Disabled != old.Disabled {
+		out = append(out, map[bool]string{true: "account disabled", false: "account enabled"}[u.Disabled])
+	}
+	if u.QuotaBytes != old.QuotaBytes {
+		out = append(out, fmt.Sprintf("quota changed from %d to %d bytes", old.QuotaBytes, u.QuotaBytes))
+	}
+	if u.DisplayName != old.DisplayName {
+		out = append(out, "display name changed")
+	}
+	return strings.Join(out, ", ")
+}
+
+// adminSignOutUser ends all of a user's web sessions, except the one the
+// administrator is using.
+func (a *API) adminSignOutUser(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	u, err := a.st.GetUser(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	keep := ""
+	if id == c.user.ID {
+		keep = c.token
+	}
+	n, err := a.st.DeleteUserSessions(r.Context(), id, keep)
+	if err != nil {
+		return err
+	}
+	a.audit(r, c.user.Email, "user.signout", u.Email, signedOut(n))
+	return ok(w, map[string]int64{"ended": n})
 }
 
 func (a *API) adminDeleteUser(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
@@ -327,9 +388,14 @@ func (a *API) adminDeleteUser(w http.ResponseWriter, r *http.Request, c *reqCtx)
 	if id == c.user.ID {
 		return badRequest("you cannot delete your own account")
 	}
+	u, err := a.st.GetUser(r.Context(), id)
+	if err != nil {
+		return err
+	}
 	if err := a.st.DeleteUser(r.Context(), id); err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "user.delete", u.Email, "")
 	return ok(w, map[string]bool{"ok": true})
 }
 
@@ -355,6 +421,7 @@ func (a *API) adminCreateAlias(w http.ResponseWriter, r *http.Request, c *reqCtx
 	if err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "alias.create", al.Address, "delivers to "+al.UserEmail)
 	return writeJSON(w, http.StatusCreated, al)
 }
 
@@ -363,9 +430,11 @@ func (a *API) adminDeleteAlias(w http.ResponseWriter, r *http.Request, c *reqCtx
 	if err != nil {
 		return err
 	}
-	if err := a.st.DeleteAlias(r.Context(), id); err != nil {
+	addr, err := a.st.DeleteAlias(r.Context(), id)
+	if err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "alias.delete", addr, "")
 	return ok(w, map[string]bool{"ok": true})
 }
 
@@ -388,6 +457,7 @@ func (a *API) adminRetryQueue(w http.ResponseWriter, r *http.Request, c *reqCtx)
 		return err
 	}
 	a.d.Kick()
+	a.audit(r, c.user.Email, "queue.retry", fmt.Sprintf("queue entry %d", id), "")
 	return ok(w, map[string]bool{"ok": true})
 }
 
@@ -396,8 +466,25 @@ func (a *API) adminDeleteQueue(w http.ResponseWriter, r *http.Request, c *reqCtx
 	if err != nil {
 		return err
 	}
+	e, err := a.st.GetQueueEntry(r.Context(), id)
+	if err != nil {
+		return err
+	}
 	if err := a.st.DeleteQueueEntry(r.Context(), id); err != nil {
 		return err
 	}
+	a.audit(r, c.user.Email, "queue.delete", fmt.Sprintf("queue entry %d", id), "from "+e.MailFrom)
 	return ok(w, map[string]bool{"ok": true})
+}
+
+// --- Audit log ---
+
+func (a *API) adminAudit(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	q := r.URL.Query()
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	entries, more, err := a.st.ListAudit(r.Context(), store.AuditQuery{Before: before, Limit: queryInt(r, "limit", 100), Search: q.Get("q")})
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"entries": entries, "more": more})
 }

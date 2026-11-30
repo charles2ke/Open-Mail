@@ -177,7 +177,9 @@ func (d *Deliverer) deliverLocalBatch(ctx context.Context, b *store.QueueBatch) 
 		case delivered[u.ID]:
 			continue
 		}
-		_, err = d.DeliverLocal(ctx, u, &Inbound{Raw: b.Entry.Data, Parsed: p, MailFrom: b.Entry.MailFrom})
+		// Mail from local users was authenticated when it was submitted.
+		_, err = d.DeliverLocal(ctx, u, &Inbound{Raw: b.Entry.Data, Parsed: p, MailFrom: b.Entry.MailFrom,
+			Spam: b.Entry.Spam, SenderVerified: b.Entry.UserID > 0 || b.Entry.SenderVerified})
 		switch {
 		case errors.Is(err, store.ErrQuotaExceeded):
 			out[r.Rcpt] = permFail("552 5.2.2 <%s>: mailbox full", r.Rcpt)

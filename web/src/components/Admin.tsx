@@ -1,10 +1,11 @@
 import { useState, type FormEvent, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Globe, Pencil, Plus, RefreshCw, RotateCw, Send, ShieldCheck, Trash2, Users } from "lucide-react";
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Globe, LogOut, Pencil, Plus, RefreshCw, RotateCw, ScrollText, Search, Send, ShieldCheck, Trash2, Users } from "lucide-react";
 import { api } from "../api";
+import { useDebounced } from "../hooks";
 import { Link } from "../router";
 import { useSession } from "../session";
-import type { DNSRecord, Domain, QueueEntry, User } from "../types";
+import type { AuditEntry, DNSRecord, Domain, QueueEntry, User } from "../types";
 import { formatBytes, fullDate, plural, relativeTime } from "../util";
 import { Avatar, CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
@@ -16,6 +17,7 @@ const tabs = [
   { id: "users", label: "Users" },
   { id: "aliases", label: "Aliases" },
   { id: "queue", label: "Mail queue" },
+  { id: "audit", label: "Audit log" },
 ];
 
 const adminKey = ["admin"] as const;
@@ -58,6 +60,7 @@ export function AdminPage({ tab }: { tab: string }) {
         {current === "users" && <UsersTab />}
         {current === "aliases" && <AliasesTab />}
         {current === "queue" && <QueueTab />}
+        {current === "audit" && <AuditTab />}
       </div>
     </div>
   );
@@ -409,6 +412,24 @@ function UsersTab() {
     }
   };
 
+  const signOut = async (u: User) => {
+    const self = u.id === me.id;
+    const ok = await dialogs.confirm({
+      title: self ? "Sign out your other browsers?" : `Sign out ${u.email}?`,
+      message: self
+        ? "Your webmail sessions in other browsers end. This browser stays signed in."
+        : "Their webmail sessions end in every browser. Mail apps stay connected; reset the password or disable the account to disconnect them too.",
+      confirmLabel: "Sign out",
+    });
+    if (!ok) return;
+    try {
+      const res = await api.admin.signOutUser(u.id);
+      toast.show({ message: res.ended > 0 ? `Ended ${plural(res.ended, "browser session")}.` : "There were no sessions to end." });
+    } catch (err) {
+      toast.error(err);
+    }
+  };
+
   return (
     <>
       <div className="list-toolbar">
@@ -455,6 +476,14 @@ function UsersTab() {
                     <td className="row-actions">
                       <button className="icon-btn small" title="Edit" aria-label={`Edit ${u.email}`} onClick={() => setEditing(u)}>
                         <Pencil size={16} />
+                      </button>
+                      <button
+                        className="icon-btn small"
+                        title={u.id === me.id ? "Sign out your other browsers" : "Sign out of all browsers"}
+                        aria-label={`Sign out ${u.email}`}
+                        onClick={() => void signOut(u)}
+                      >
+                        <LogOut size={16} />
                       </button>
                       <button
                         className="icon-btn small"
@@ -537,7 +566,7 @@ function UserEditor({ user, self, onClose, onSaved }: { user: User | null; self:
           ...(password ? { password } : {}),
         });
         if (updated.id === me.id) setUser(updated);
-        toast.show({ message: password ? `Saved. ${user.email} was signed out of the web app.` : "Saved." });
+        toast.show({ message: password ? `Saved. ${user.email} was signed out of webmail and mail apps.` : "Saved." });
       }
       onSaved();
     } catch (err) {
@@ -859,6 +888,111 @@ function QueueTab() {
           )
         }
       </Loaded>
+    </>
+  );
+}
+
+// --- Audit log ---
+
+const auditActions: Record<string, string> = {
+  login: "Signed in",
+  "login.failed": "Failed sign-in",
+  logout: "Signed out",
+  setup: "Completed setup",
+  "password.change": "Changed password",
+  "session.revoke": "Signed out browsers",
+  "user.create": "Created user",
+  "user.update": "Changed user",
+  "user.delete": "Deleted user",
+  "user.signout": "Signed out user",
+  "domain.create": "Added domain",
+  "domain.delete": "Deleted domain",
+  "alias.create": "Created alias",
+  "alias.delete": "Deleted alias",
+  "queue.retry": "Retried delivery",
+  "queue.delete": "Deleted from queue",
+  backup: "Backed up",
+};
+
+const auditSources: Record<AuditEntry["source"], string> = {
+  web: "Webmail",
+  imap: "IMAP",
+  smtp: "SMTP",
+  cli: "Command line",
+  system: "Server",
+};
+
+function AuditTab() {
+  const [text, setText] = useState("");
+  const search = useDebounced(text.trim(), 300);
+  const q = useInfiniteQuery({
+    queryKey: [...adminKey, "audit", search],
+    queryFn: ({ pageParam }) => api.admin.audit(search, pageParam),
+    initialPageParam: 0,
+    getNextPageParam: (last) => (last.more && last.entries.length > 0 ? last.entries[last.entries.length - 1].id : undefined),
+    placeholderData: keepPreviousData,
+  });
+  const entries = q.data?.pages.flatMap((p) => p.entries) ?? [];
+
+  return (
+    <>
+      <div className="list-toolbar">
+        <form className="page-search" role="search" onSubmit={(e) => e.preventDefault()}>
+          <Search size={18} />
+          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Search the audit log" aria-label="Search the audit log" />
+        </form>
+        <button className="btn" onClick={() => void q.refetch()} disabled={q.isFetching}>
+          <RefreshCw size={16} className={q.isFetching ? "spin" : undefined} /> Refresh
+        </button>
+      </div>
+      {q.isPending ? (
+        <Spinner />
+      ) : q.isError ? (
+        <div className="error-text">{q.error.message}</div>
+      ) : entries.length === 0 ? (
+        <EmptyState icon={<ScrollText size={56} strokeWidth={1} />} title={search ? "No matching events" : "No events yet"}>
+          <p>Sign-ins, failed sign-ins and administrative changes are recorded here.</p>
+        </EmptyState>
+      ) : (
+        <>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>User</th>
+                <th>Event</th>
+                <th className="hide-narrow">Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map((e) => (
+                <tr key={e.id}>
+                  <td className="muted small" title={relativeTime(e.created_at) || undefined}>
+                    {fullDate(e.created_at)}
+                  </td>
+                  <td>{e.actor || <span className="muted">—</span>}</td>
+                  <td>
+                    <div>
+                      <span className={"badge" + (e.action === "login.failed" ? " status-error" : "")}>{auditActions[e.action] ?? e.action}</span>
+                      {e.target && e.target !== e.actor && <> {e.target}</>}
+                    </div>
+                    {e.detail && <div className="muted small">{e.detail}</div>}
+                  </td>
+                  <td className="muted small hide-narrow">
+                    {auditSources[e.source] ?? e.source}
+                    {e.remote && <div>{e.remote}</div>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {q.hasNextPage && (
+            <button className="btn" onClick={() => void q.fetchNextPage()} disabled={q.isFetchingNextPage}>
+              {q.isFetchingNextPage ? "Loading…" : "Show older events"}
+            </button>
+          )}
+        </>
+      )}
     </>
   );
 }

@@ -6,8 +6,8 @@ import { useFolderActions } from "../folderActions";
 import { keys, useLabels, useMailboxes } from "../queries";
 import { Link } from "../router";
 import { useSession } from "../session";
-import type { Filter, Label, Mailbox, Settings as SettingsT, Vacation } from "../types";
-import { formatBytes, fullDate, toLocalInput } from "../util";
+import type { Filter, Label, Mailbox, Settings as SettingsT, Vacation, WebSession } from "../types";
+import { describeBrowser, formatBytes, fullDate, plural, relativeTime, toLocalInput } from "../util";
 import { folderTree } from "../views";
 import { CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
@@ -103,8 +103,8 @@ function SaveBar({ dirty, saving, onCancel }: { dirty: boolean; saving: boolean;
 
 /** Reports whether editor HTML has no visible content. */
 function isBlankHTML(html: string): boolean {
-  if (/<img\b/i.test(html)) return false;
-  return html.replace(/<[^>]*>|&nbsp;|\s/gi, "") === "";
+  const body = new DOMParser().parseFromString(html, "text/html").body;
+  return !body.querySelector("img") && !body.textContent?.trim();
 }
 
 const notificationsSupported = typeof Notification !== "undefined";
@@ -1015,7 +1015,90 @@ function AccountTab() {
           </div>
         </Row>
       </form>
+      <SessionsSection />
     </div>
+  );
+}
+
+const sessionsKey = ["sessions"] as const;
+
+function SessionsSection() {
+  const q = useQuery({ queryKey: sessionsKey, queryFn: api.sessions });
+  const qc = useQueryClient();
+  const toast = useToast();
+  const dialogs = useDialogs();
+  const refresh = () => void qc.invalidateQueries({ queryKey: sessionsKey });
+
+  const revoke = async (s: WebSession) => {
+    try {
+      await api.revokeSession(s.id);
+      toast.show({ message: `${describeBrowser(s.user_agent)} was signed out.` });
+    } catch (err) {
+      toast.error(err);
+    }
+    refresh();
+  };
+
+  const revokeOthers = async () => {
+    const ok = await dialogs.confirm({
+      title: "Sign out all other browsers?",
+      message: "Webmail is signed out everywhere except in this browser. Mail apps stay connected; change your password to disconnect them too.",
+      confirmLabel: "Sign out",
+    });
+    if (!ok) return;
+    try {
+      const res = await api.revokeOtherSessions();
+      toast.show({ message: `Signed out ${plural(res.ended, "other browser")}.` });
+    } catch (err) {
+      toast.error(err);
+    }
+    refresh();
+  };
+
+  // The current browser first; the rest keep the server's most-recently-active order.
+  const sessions = [...(q.data ?? [])].sort((a, b) => Number(b.current) - Number(a.current));
+  return (
+    <>
+      <h2>Signed-in browsers</h2>
+      <p className="muted">Where you're signed in to webmail. If you don't recognize a browser, sign it out and change your password.</p>
+      {q.isPending ? (
+        <Spinner />
+      ) : q.isError ? (
+        <div className="error-text">{q.error.message}</div>
+      ) : (
+        <table className="table">
+          <tbody>
+            {sessions.map((s) => (
+              <tr key={s.id}>
+                <td>
+                  <div title={s.user_agent}>
+                    {describeBrowser(s.user_agent)} {s.current && <span className="badge status-ok">This browser</span>}
+                  </div>
+                  <div className="muted small">
+                    {s.ip || "Unknown address"} · signed in {fullDate(s.created_at)}
+                  </div>
+                </td>
+                <td className="muted small hide-narrow">
+                  {s.current ? "Active now" : `Last active ${relativeTime(s.last_seen_at) || fullDate(s.last_seen_at)}`}
+                </td>
+                <td className="row-actions">
+                  {!s.current && (
+                    <button className="btn small" aria-label={`Sign out ${describeBrowser(s.user_agent)} at ${s.ip}`} onClick={() => void revoke(s)}>
+                      Sign out
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {sessions.some((s) => !s.current) && (
+        <button className="btn" onClick={() => void revokeOthers()}>
+          Sign out all other browsers
+        </button>
+      )}
+    </>
   );
 }
 

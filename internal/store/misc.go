@@ -288,6 +288,35 @@ type Session struct {
 	LastSeenAt time.Time
 }
 
+// SessionPolicy limits how long web sessions last. It is checked whenever a
+// session is used, so changing it also applies to existing sessions.
+type SessionPolicy struct {
+	// Lifetime is the longest a session lasts, however active it is.
+	Lifetime time.Duration
+	// IdleTimeout ends sessions that have not been used for this long. Zero
+	// (or more than Lifetime) means Lifetime.
+	IdleTimeout time.Duration
+}
+
+func (p SessionPolicy) idle() time.Duration {
+	if p.IdleTimeout <= 0 || p.IdleTimeout > p.Lifetime {
+		return p.Lifetime
+	}
+	return p.IdleTimeout
+}
+
+// valid reports whether a session with these timestamps (Unix seconds) may
+// still be used at now. Use is recorded at most once a minute, so sessions
+// can end up to a minute before their idle timeout.
+func (p SessionPolicy) valid(now time.Time, created, seen, expires int64) bool {
+	return now.Unix() < expires && now.Unix() < p.end(created, seen, expires)
+}
+
+// end returns when a session with these timestamps expires.
+func (p SessionPolicy) end(created, seen, expires int64) int64 {
+	return min(expires, created+int64(p.Lifetime/time.Second), seen+int64(p.idle()/time.Second))
+}
+
 func randomToken(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -301,50 +330,123 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SessionID returns the ID under which the session with the secret token is
+// stored and listed. The token cannot be derived from the ID.
+func SessionID(token string) string { return hashToken(token) }
+
 // CreateSession starts a session and returns its secret token and CSRF token.
-func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Duration, ip, userAgent string) (token, csrf string, err error) {
+func (s *Store) CreateSession(ctx context.Context, userID int64, policy SessionPolicy, ip, userAgent string) (token, csrf string, err error) {
 	token, csrf = randomToken(32), randomToken(24)
-	if len(userAgent) > 300 {
-		userAgent = userAgent[:300]
-	}
+	userAgent = truncate(userAgent, 300)
 	now := time.Now()
 	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO sessions(id, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, hashToken(token), userID, csrf, now.Unix(), now.Unix(), now.Add(ttl).Unix(), ip, userAgent)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, hashToken(token), userID, csrf, now.Unix(), now.Unix(), now.Add(policy.idle()).Unix(), ip, userAgent)
 		return err
 	})
 	return token, csrf, err
 }
 
-// SessionByToken looks up a valid session. Sessions are extended (sliding
-// expiry by ttl) at most once per minute.
-func (s *Store) SessionByToken(ctx context.Context, token string, ttl time.Duration) (*Session, error) {
+// SessionByToken looks up a session that is valid under policy. Use of the
+// session is recorded, and its expiry extended, at most once a minute.
+func (s *Store) SessionByToken(ctx context.Context, token string, policy SessionPolicy) (*Session, error) {
 	if token == "" {
 		return nil, ErrNotFound
 	}
 	id := hashToken(token)
 	var sess Session
-	var exp, seen int64
-	err := s.db.QueryRowContext(ctx, `SELECT user_id, csrf_token, expires_at, last_seen_at FROM sessions WHERE id = ?`, id).
-		Scan(&sess.UserID, &sess.CSRFToken, &exp, &seen)
+	var created, seen, exp int64
+	err := s.db.QueryRowContext(ctx, `SELECT user_id, csrf_token, created_at, last_seen_at, expires_at FROM sessions WHERE id = ?`, id).
+		Scan(&sess.UserID, &sess.CSRFToken, &created, &seen, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	if now.Unix() >= exp {
+	if !policy.valid(now, created, seen, exp) {
 		return nil, ErrNotFound
 	}
-	sess.ExpiresAt, sess.LastSeenAt = fromUnix(exp), fromUnix(seen)
 	if now.Unix()-seen > 60 {
-		newExp := now.Add(ttl).Unix()
+		seen = now.Unix()
+		exp = min(created+int64(policy.Lifetime/time.Second), now.Add(policy.idle()).Unix())
 		_ = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-			_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ?, expires_at = MAX(expires_at, ?) WHERE id = ?`, now.Unix(), newExp, id)
+			_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?`, seen, exp, id)
 			return err
 		})
 	}
+	sess.ExpiresAt, sess.LastSeenAt = fromUnix(policy.end(created, seen, exp)), fromUnix(seen)
 	return &sess, nil
+}
+
+// SessionValidByToken checks a session without recording activity or extending
+// its expiration.
+func (s *Store) SessionValidByToken(ctx context.Context, token string, policy SessionPolicy) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	var created, seen, exp int64
+	err := s.db.QueryRowContext(ctx, `SELECT created_at, last_seen_at, expires_at FROM sessions WHERE id = ?`, hashToken(token)).
+		Scan(&created, &seen, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return policy.valid(time.Now(), created, seen, exp), nil
+}
+
+// SessionInfo describes one of a user's web sessions.
+type SessionInfo struct {
+	ID         string    `json:"id"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	IP         string    `json:"ip"`
+	UserAgent  string    `json:"user_agent"`
+	// Current marks the session the list was requested with.
+	Current bool `json:"current"`
+}
+
+// ListSessions returns the user's sessions that are valid under policy, most
+// recently used first. currentToken identifies the caller's own session.
+func (s *Store) ListSessions(ctx context.Context, userID int64, currentToken string, policy SessionPolicy) ([]SessionInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, created_at, last_seen_at, expires_at, ip, user_agent FROM sessions
+		WHERE user_id = ? ORDER BY last_seen_at DESC, created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	now, current := time.Now(), hashToken(currentToken)
+	out := []SessionInfo{}
+	for rows.Next() {
+		var si SessionInfo
+		var created, seen, exp int64
+		if err := rows.Scan(&si.ID, &created, &seen, &exp, &si.IP, &si.UserAgent); err != nil {
+			return nil, err
+		}
+		if !policy.valid(now, created, seen, exp) {
+			continue
+		}
+		si.CreatedAt, si.LastSeenAt, si.ExpiresAt = fromUnix(created), fromUnix(seen), fromUnix(policy.end(created, seen, exp))
+		si.Current = si.ID == current
+		out = append(out, si)
+	}
+	return out, rows.Err()
+}
+
+// RevokeSession ends one of the user's sessions by its ID and returns the
+// address the session was started from.
+func (s *Store) RevokeSession(ctx context.Context, userID int64, id string) (ip string, err error) {
+	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		err := tx.QueryRowContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id = ? RETURNING ip`, userID, id).Scan(&ip)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	return ip, err
 }
 
 // DeleteSession ends a session.
@@ -355,12 +457,19 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 	})
 }
 
-// DeleteUserSessions ends all of a user's sessions except keepToken.
-func (s *Store) DeleteUserSessions(ctx context.Context, userID int64, keepToken string) error {
-	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, userID, hashToken(keepToken))
+// DeleteUserSessions ends all of a user's sessions except keepToken and
+// returns how many it ended.
+func (s *Store) DeleteUserSessions(ctx context.Context, userID int64, keepToken string) (int64, error) {
+	var n int64
+	err := s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, userID, hashToken(keepToken))
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
 		return err
 	})
+	return n, err
 }
 
 // Upload is a file uploaded for attaching to a message.

@@ -93,7 +93,9 @@ func (m *mxSession) Data(r io.Reader) error {
 	logger := s.log.With("remote", ip.String(), "helo", helo, "from", m.from, "rcpts", m.rcpts, "size", len(raw))
 
 	var prepend []string
-	spam := false
+	// Without inbound checks the administrator trusts the senders, for
+	// example because a filtering gateway receives mail first.
+	spam, senderVerified := false, true
 	if s.opts.AuthChecks {
 		fromDomain := email.DomainOf(p.PrimaryFrom().Address)
 		v := s.checkAuth(ctx, ip, helo, m.from, raw, p, fromDomain != "" && s.st.IsLocalDomain(ctx, fromDomain))
@@ -102,7 +104,7 @@ func (m *mxSession) Data(r io.Reader) error {
 			logger.Info("message rejected", "reason", v.reason)
 			return smtpErr(550, smtp.EnhancedCode{5, 7, 1}, "Message rejected due to the "+v.reason)
 		}
-		spam = v.spam
+		spam, senderVerified = v.spam, v.senderVerified(m.from)
 		if spam {
 			logger = logger.With("spam", v.reason)
 		}
@@ -145,7 +147,7 @@ func (m *mxSession) Data(r io.Reader) error {
 	var failed []string
 	quotaOnly := true
 	for _, u := range m.users {
-		_, err := s.d.DeliverLocal(ctx, u, &delivery.Inbound{Raw: final, MailFrom: m.from, Spam: spam})
+		_, err := s.d.DeliverLocal(ctx, u, &delivery.Inbound{Raw: final, MailFrom: m.from, Spam: spam, SenderVerified: senderVerified})
 		if err == nil {
 			delivered++
 			continue
@@ -166,8 +168,8 @@ func (m *mxSession) Data(r io.Reader) error {
 		// The message was accepted for some recipients, so it cannot be
 		// refused any more; retry the rest from the queue, which bounces
 		// the message if delivery keeps failing.
-		_, err := s.st.Enqueue(ctx, &store.QueueEntry{MailFrom: m.from, MessageID: p.MessageID, Subject: p.Subject, Data: final},
-			failed, s.now().Add(time.Minute))
+		_, err := s.st.Enqueue(ctx, &store.QueueEntry{MailFrom: m.from, MessageID: p.MessageID, Subject: p.Subject, Data: final,
+			Spam: spam, SenderVerified: senderVerified}, failed, s.now().Add(time.Minute))
 		if err != nil {
 			logger.Error("queueing failed local deliveries failed", "err", err)
 			return errTempFailure

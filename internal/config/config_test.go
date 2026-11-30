@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +43,64 @@ func TestLoadInvalidEnvironment(t *testing.T) {
 	for env := range invalid {
 		if !strings.Contains(err.Error(), env) {
 			t.Errorf("the error does not mention %s: %v", env, err)
+		}
+	}
+}
+
+func TestLoadSecretFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Setenv("TITOMAIL_ADMIN_PASSWORD_FILE", write("admin", "admin secret\n"))
+	cfg, err := Load([]string{"-relay-password-file", write("relay", "relay secret\r\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminPassword != "admin secret" || cfg.RelayPassword != "relay secret" {
+		t.Errorf("passwords %q and %q, want the file contents without the final newline", cfg.AdminPassword, cfg.RelayPassword)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("validating again: %v", err)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-admin-password", "inline"}, "mutually exclusive"},
+		{[]string{"-relay-password-file", filepath.Join(dir, "missing")}, "relay-password-file"},
+		{[]string{"-relay-password-file", write("empty", "\n")}, "is empty"},
+	} {
+		if _, err := Load(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Load(%q) = %v, want an error containing %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+func TestValidateSessionAndLogOptions(t *testing.T) {
+	cfg, err := Load([]string{"-log-format", "json", "-session-lifetime", "12h", "-session-idle-timeout", "30m", "-audit-retention", "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LogFormat != "json" || cfg.SessionLifetime != 12*time.Hour || cfg.SessionIdleTimeout != 30*time.Minute || cfg.AuditRetention != 0 {
+		t.Errorf("options not applied: %+v", cfg)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-log-format", "xml"}, "log-format"},
+		{[]string{"-session-lifetime", "1m"}, "session-lifetime"},
+		{[]string{"-session-lifetime", "24h", "-session-idle-timeout", "48h"}, "session-idle-timeout"},
+		{[]string{"-audit-retention", "-1h"}, "audit-retention"},
+	} {
+		if _, err := Load(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Load(%q) = %v, want an error containing %q", tc.args, err, tc.want)
 		}
 	}
 }

@@ -21,12 +21,13 @@ import (
 // authVerdict is the outcome of SPF, DKIM and DMARC checks on an inbound
 // message.
 type authVerdict struct {
-	spf     spf.Result
-	dkim    []*dkim.Verification
-	dmarc   authres.ResultValue
-	policy  dmarc.Policy
-	from    string
-	results []authres.Result
+	spf         spf.Result
+	dkim        []*dkim.Verification
+	dmarc       authres.ResultValue
+	policy      dmarc.Policy
+	from        string
+	fromAddress string
+	results     []authres.Result
 	// reject is set when the sender's DMARC policy asks for rejection.
 	reject bool
 	// spam is set when the message should go to the Junk folder.
@@ -85,6 +86,41 @@ func aligned(a, b string, mode dmarc.AlignmentMode) bool {
 	return orgDomain(a) == orgDomain(b)
 }
 
+// senderVerified reports whether the envelope sender passed SPF or matches
+// an address protected by a valid, aligned DKIM signature.
+func (v *authVerdict) senderVerified(mailFrom string) bool {
+	domain := email.DomainOf(mailFrom)
+	if domain == "" {
+		return false
+	}
+	if v.spf == spf.Pass {
+		return true
+	}
+	if !sameAddress(mailFrom, v.fromAddress) {
+		return false
+	}
+	for _, d := range v.dkim {
+		if d.Err == nil && hasSignedFrom(d) && aligned(d.Domain, domain, dmarc.AlignmentRelaxed) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSignedFrom(v *dkim.Verification) bool {
+	for _, name := range v.HeaderKeys {
+		if strings.EqualFold(name, "from") {
+			return true
+		}
+	}
+	return false
+}
+
+func sameAddress(a, b string) bool {
+	aAt, bAt := strings.LastIndexByte(a, '@'), strings.LastIndexByte(b, '@')
+	return aAt > 0 && bAt > 0 && a[:aAt] == b[:bAt] && strings.EqualFold(a[aAt+1:], b[bAt+1:])
+}
+
 // checkAuth evaluates SPF for the envelope sender, DKIM signatures and the
 // DMARC policy of the From domain. localFrom reports whether the From
 // domain is hosted here, in which case unauthenticated mail is treated as
@@ -126,6 +162,9 @@ func (s *Server) checkAuth(ctx context.Context, ip net.IP, helo, mailFrom string
 	}
 
 	v.from = email.DomainOf(p.PrimaryFrom().Address)
+	if len(p.From) == 1 {
+		v.fromAddress = p.From[0].Address
+	}
 	if v.from == "" {
 		v.spam, v.reason = true, "no From address"
 		v.results = append(v.results, &authres.DMARCResult{Value: authres.ResultPermError, Reason: "no From domain"})

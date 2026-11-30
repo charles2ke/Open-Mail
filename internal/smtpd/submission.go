@@ -49,7 +49,7 @@ func (ss *subSession) login(identity, username, password string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := ss.s.auth.Login(ctx, ss.conn.Conn().RemoteAddr().String(), username, password)
+	u, err := ss.s.auth.Login(ctx, store.SourceSMTP, ss.conn.Conn().RemoteAddr().String(), username, password)
 	switch {
 	case errors.Is(err, auth.ErrThrottled):
 		return smtpErr(454, smtp.EnhancedCode{4, 7, 0}, "Too many failed login attempts, try again later")
@@ -64,11 +64,31 @@ func (ss *subSession) login(identity, username, password string) error {
 	return nil
 }
 
+// recheck signs the connection out when the account was deleted or
+// disabled, or its password changed, after it logged in.
+func (ss *subSession) recheck(ctx context.Context) error {
+	err := ss.s.st.RecheckUser(ctx, ss.user)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrInvalidCredentials):
+		ss.s.log.Info("submission login revoked", "remote", ss.conn.Conn().RemoteAddr().String(), "user", ss.user.Email)
+		ss.user = nil
+		return smtpErr(530, smtp.EnhancedCode{5, 7, 0}, "Authentication required: the login is no longer valid")
+	default:
+		ss.s.log.Error("submission login check failed", "err", err)
+		return errTempFailure
+	}
+}
+
 func (ss *subSession) Mail(from string, _ *smtp.MailOptions) error {
 	if ss.user == nil {
 		return errAuthRequired
 	}
 	ss.Reset()
+	if err := ss.recheck(context.Background()); err != nil {
+		return err
+	}
 	addr := email.NormalizeAddress(from)
 	if from != "" && !ss.s.st.CanSendAs(context.Background(), ss.user, addr) {
 		return smtpErr(553, smtp.EnhancedCode{5, 7, 1}, "Sender address rejected: not owned by "+ss.user.Email)
@@ -101,11 +121,31 @@ func (ss *subSession) Data(r io.Reader) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	p := email.Parse(raw)
-	if len(p.From) == 0 {
-		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Message has no From header")
+	if err := ss.recheck(ctx); err != nil {
+		return err
 	}
-	for _, a := range p.From {
+	p := email.Parse(raw)
+	// The addresses checked here must be the ones recipients see: exactly
+	// one From and at most one Sender field (RFC 5322 section 3.6), parsed
+	// strictly rather than leniently.
+	switch n := countHeader(raw, "From"); {
+	case n == 0:
+		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Message has no From header")
+	case n > 1:
+		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Message has more than one From header")
+	}
+	if countHeader(raw, "Sender") > 1 {
+		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Message has more than one Sender header")
+	}
+	from, err := p.Header.AddressList("From")
+	if err != nil || len(from) == 0 {
+		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Malformed From header")
+	}
+	sender, err := p.Header.AddressList("Sender")
+	if err != nil || len(sender) > 1 {
+		return smtpErr(550, smtp.EnhancedCode{5, 6, 0}, "Malformed Sender header")
+	}
+	for _, a := range append(from, sender...) {
 		if !ss.s.st.CanSendAs(ctx, ss.user, a.Address) {
 			return smtpErr(553, smtp.EnhancedCode{5, 7, 1}, "From address rejected: not owned by "+ss.user.Email)
 		}

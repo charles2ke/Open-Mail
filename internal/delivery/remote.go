@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/smtp"
 	"net/textproto"
 	"sort"
@@ -25,6 +26,38 @@ const (
 	maxAddrsPerMX = 2
 	connTimeout   = 10 * time.Minute
 )
+
+// TLS policies for direct-to-MX delivery.
+const (
+	// TLSOpportunistic encrypts when the server offers STARTTLS, without
+	// verifying its certificate, and falls back to plain text if the
+	// handshake fails, like most MTAs do without MTA-STS or DANE.
+	TLSOpportunistic = "opportunistic"
+	// TLSRequire refuses to deliver without STARTTLS but does not verify
+	// the certificate.
+	TLSRequire = "require"
+	// TLSVerify refuses to deliver unless the certificate is valid for the
+	// MX host name.
+	TLSVerify = "verify"
+)
+
+var (
+	sharedAddrSpace = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetwork     = netip.MustParsePrefix("0.0.0.0/8")
+)
+
+// isPublicAddr reports whether ip can be a mail exchanger on the internet.
+// Anyone who controls a domain's DNS chooses its MX addresses, so without
+// this check they could make the server connect to services on its own
+// host or network.
+func isPublicAddr(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	a = a.Unmap()
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !sharedAddrSpace.Contains(a) && !thisNetwork.Contains(a)
+}
 
 func (d *Deliverer) deliverRemoteBatch(ctx context.Context, b *store.QueueBatch) map[string]*failure {
 	rcpts := make([]string, len(b.Rcpts))
@@ -63,6 +96,19 @@ func (d *Deliverer) deliverRemoteBatch(ctx context.Context, b *store.QueueBatch)
 		if err != nil || len(ips) == 0 {
 			last = tempFail("cannot resolve MX host %s: %v", host, err)
 			continue
+		}
+		if !d.opts.AllowPrivateMX {
+			public := ips[:0:0]
+			for _, ip := range ips {
+				if isPublicAddr(ip.IP) {
+					public = append(public, ip)
+				}
+			}
+			if len(public) == 0 {
+				last = tempFail("MX host %s has no public address (%s)", host, ips[0].IP)
+				continue
+			}
+			ips = public
 		}
 		// Prefer IPv4: many hosts lack IPv6 connectivity or reverse DNS.
 		sort.SliceStable(ips, func(i, j int) bool { return ips[i].IP.To4() != nil && ips[j].IP.To4() == nil })
@@ -185,21 +231,24 @@ func (d *Deliverer) smtpTransaction(ctx context.Context, host, addr string, opts
 		if relay != nil {
 			cfg = d.relayTLSConfig(relay.Host)
 		} else {
-			// Opportunistic TLS: encrypt even if the certificate can't be
-			// verified, as most MTAs do (no MTA-STS/DANE support yet).
-			cfg = &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec
+			cfg = d.mxTLSConfig(host)
 		}
 		if err := c.StartTLS(cfg); err != nil {
-			if relay == nil {
-				d.log.Info("STARTTLS failed, retrying without TLS", "host", host, "err", err)
-				c.Close()
-				opts.noTLS = true
-				return d.smtpTransaction(ctx, host, addr, opts, from, rcpts, data)
+			if relay != nil {
+				return nil, tempFail("STARTTLS with relay %s failed: %v", host, err)
 			}
-			return nil, tempFail("STARTTLS with relay %s failed: %v", host, err)
+			if d.opts.OutboundTLS != TLSOpportunistic {
+				return nil, tempFail("STARTTLS with %s failed: %v", host, err)
+			}
+			d.log.Info("STARTTLS failed, retrying without TLS", "host", host, "err", err)
+			c.Close()
+			opts.noTLS = true
+			return d.smtpTransaction(ctx, host, addr, opts, from, rcpts, data)
 		}
 	} else if relay != nil && relay.TLS == "starttls" {
 		return nil, tempFail("relay %s does not support STARTTLS", host)
+	} else if relay == nil && d.opts.OutboundTLS != TLSOpportunistic {
+		return nil, tempFail("%s does not offer STARTTLS, which outbound TLS policy %q requires", host, d.opts.OutboundTLS)
 	}
 	if relay != nil && relay.Username != "" {
 		if err := c.Auth(smtp.PlainAuth("", relay.Username, relay.Password, host)); err != nil {
@@ -257,6 +306,23 @@ func (d *Deliverer) relayTLSConfig(host string) *tls.Config {
 		if cfg.ServerName == "" {
 			cfg.ServerName = host
 		}
+		return cfg
+	}
+	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+}
+
+// mxTLSConfig returns the TLS configuration for STARTTLS with a mail
+// exchanger.
+func (d *Deliverer) mxTLSConfig(host string) *tls.Config {
+	if d.opts.OutboundTLS != TLSVerify {
+		// Encrypt without verifying the certificate: without MTA-STS or
+		// DANE, many legitimate mail exchangers have certificates that
+		// don't match their MX name.
+		return &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec
+	}
+	if d.opts.MXTLSConfig != nil {
+		cfg := d.opts.MXTLSConfig.Clone()
+		cfg.ServerName = host
 		return cfg
 	}
 	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}

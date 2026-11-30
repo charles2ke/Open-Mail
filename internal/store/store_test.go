@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,6 +94,18 @@ func TestUsersAndAuth(t *testing.T) {
 	}
 	if pk, err := d.DKIMPublicKey(); err != nil || len(pk) < 300 {
 		t.Errorf("dkim public key = %q, %v", pk, err)
+	}
+}
+
+func TestRestrictFilesReturnsChmodError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	if err := os.WriteFile(path, []byte("database"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("chmod failed")
+	err := restrictFilesWith(path, func(string, fs.FileMode) error { return want })
+	if !errors.Is(err, want) {
+		t.Fatalf("restrictFilesWith error = %v, want %v", err, want)
 	}
 }
 
@@ -492,8 +506,8 @@ func TestScheduledQueueMigration(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	u := newTestUser(t, s, "me@example.com")
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE queue DROP COLUMN scheduled;
-		UPDATE meta SET value = '1' WHERE key = 'schema_version'`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE audit_log; ALTER TABLE queue DROP COLUMN spam; ALTER TABLE queue DROP COLUMN sender_verified;
+		ALTER TABLE queue DROP COLUMN scheduled; UPDATE meta SET value = '1' WHERE key = 'schema_version'`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -569,5 +583,182 @@ func TestVacationAndSenderPrefs(t *testing.T) {
 	}
 	if k := s.GetSenderPref(ctx, u.ID, "Friend@spam.example"); k != SenderTrusted {
 		t.Errorf("address pref should win over domain: %q", k)
+	}
+}
+
+func TestSessionPolicy(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	u := newTestUser(t, s, "sess@example.test")
+	other := newTestUser(t, s, "other@example.test")
+	policy := SessionPolicy{Lifetime: 24 * time.Hour, IdleTimeout: time.Hour}
+
+	newSession := func(ip string) string {
+		t.Helper()
+		token, _, err := s.CreateSession(ctx, u.ID, policy, ip, "Agent "+ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	// age moves a session back in time as if it had been created and last
+	// used the given durations ago, with the expiry stored at its last use.
+	age := func(token string, created, seen time.Duration, expires time.Time) {
+		t.Helper()
+		now := time.Now()
+		if _, err := s.db.Exec(`UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = ? WHERE id = ?`,
+			now.Add(-created).Unix(), now.Add(-seen).Unix(), expires.Unix(), hashToken(token)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	valid := func(token string, p SessionPolicy) bool {
+		t.Helper()
+		_, err := s.SessionByToken(ctx, token, p)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+
+	active, idle, old, current := newSession("192.0.2.1"), newSession("192.0.2.2"), newSession("192.0.2.3"), newSession("192.0.2.4")
+	age(active, 2*time.Hour, 30*time.Minute, time.Now().Add(30*time.Minute))
+	age(idle, 2*time.Hour, 61*time.Minute, time.Now().Add(-time.Minute))
+	// Sessions slid their expiry forever before the lifetime was enforced.
+	age(old, 25*time.Hour, 2*time.Minute, time.Now().Add(29*24*time.Hour))
+
+	if !valid(active, policy) || valid(idle, policy) || valid(old, policy) || !valid(current, policy) {
+		t.Fatal("want only the active and current sessions to be valid")
+	}
+	sess, err := s.SessionByToken(ctx, active, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Until(sess.ExpiresAt); d < 59*time.Minute || d > time.Hour {
+		t.Errorf("used session expires in %v, want its idle timeout", d)
+	}
+	// A stricter policy applies to existing sessions.
+	if valid(active, SessionPolicy{Lifetime: time.Hour}) {
+		t.Error("session older than a shortened lifetime is still valid")
+	}
+
+	list, err := s.ListSessions(ctx, u.ID, current, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != SessionID(current) || !list[0].Current || list[1].ID != SessionID(active) || list[1].Current {
+		t.Fatalf("sessions = %+v, want the current then the active session", list)
+	}
+	if list[0].IP != "192.0.2.4" || list[0].UserAgent != "Agent 192.0.2.4" || list[0].CreatedAt.IsZero() {
+		t.Errorf("session details = %+v", list[0])
+	}
+
+	if _, err := s.RevokeSession(ctx, other.ID, SessionID(active)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("revoking another user's session: %v, want ErrNotFound", err)
+	}
+	if ip, err := s.RevokeSession(ctx, u.ID, SessionID(active)); err != nil || ip != "192.0.2.1" {
+		t.Fatalf("RevokeSession = %q, %v", ip, err)
+	}
+	if valid(active, policy) {
+		t.Error("revoked session is still valid")
+	}
+	n, err := s.DeleteUserSessions(ctx, u.ID, current)
+	if err != nil || n != 2 {
+		t.Errorf("DeleteUserSessions = %d, %v; want the idle and old sessions ended", n, err)
+	}
+	if !valid(current, policy) {
+		t.Error("kept session was ended")
+	}
+}
+
+func TestAuditLog(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	add := func(e AuditEntry) {
+		t.Helper()
+		if err := s.AddAudit(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(AuditEntry{Actor: "old@example.test", Action: "login", CreatedAt: time.Now().Add(-48 * time.Hour)})
+	for i := range 4 {
+		add(AuditEntry{Actor: fmt.Sprintf("user%d@example.test", i), Action: "login", Remote: "192.0.2.1", Source: SourceWeb})
+	}
+	add(AuditEntry{Actor: "Admin@Example.test", Action: "user.create", Target: "100%_off@example.test", Source: SourceCLI})
+
+	page, more, err := s.ListAudit(ctx, AuditQuery{Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 4 || !more || page[0].Action != "user.create" || page[0].Source != SourceCLI || page[0].CreatedAt.IsZero() {
+		t.Fatalf("first page = %+v, more %v", page, more)
+	}
+	page, more, err = s.ListAudit(ctx, AuditQuery{Before: page[3].ID, Limit: 4})
+	if err != nil || len(page) != 2 || more || page[1].Actor != "old@example.test" {
+		t.Fatalf("second page = %+v, more %v, err %v", page, more, err)
+	}
+
+	for search, want := range map[string]int{"admin@EXAMPLE": 1, "%_": 1, "_": 1, "192.0.2.1": 4, "nothing": 0} {
+		got, _, err := s.ListAudit(ctx, AuditQuery{Search: search})
+		if err != nil || len(got) != want {
+			t.Errorf("search %q: %d entries, %v; want %d", search, len(got), err, want)
+		}
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.AddAudit(canceled, AuditEntry{Action: "logout"}); err != nil {
+		t.Errorf("recording with a canceled context: %v", err)
+	}
+
+	if n, err := s.PruneAudit(ctx, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Errorf("PruneAudit = %d, %v; want the old entry deleted", n, err)
+	}
+	if all, _, _ := s.ListAudit(ctx, AuditQuery{}); len(all) != 6 {
+		t.Errorf("%d entries after pruning, want 6", len(all))
+	}
+}
+
+func TestDatabaseFilesArePrivate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "titomail.db")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	newTestUser(t, s, "backup@example.test")
+	for _, p := range []string{path, path + "-wal"} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: %v, %v; want mode 0600", p, fi.Mode().Perm(), err)
+		}
+	}
+
+	backup := filepath.Join(dir, "backup.db")
+	if err := s.Backup(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(backup); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("backup: %v, %v; want mode 0600", fi.Mode().Perm(), err)
+	}
+	if err := s.Backup(ctx, backup); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("overwriting a backup: %v, want ErrExist", err)
+	}
+	b, err := Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.UserByEmail(ctx, "backup@example.test"); err != nil {
+		t.Errorf("user missing from backup: %v", err)
+	}
+	if err := b.Ping(ctx); err != nil {
+		t.Errorf("Ping: %v", err)
 	}
 }
