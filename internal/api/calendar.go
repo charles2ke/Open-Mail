@@ -1491,7 +1491,8 @@ func (req *rsvpReq) check(optional bool) error {
 }
 
 // rsvpEvent answers an invitation: all of it, or with scope=this the
-// instance in the instance parameter.
+// instance in the instance parameter. A changed instance is answered alone
+// unless scope=all.
 func (a *API) rsvpEvent(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 	row, cal, err := a.loadEvent(r, c)
 	if err != nil {
@@ -1520,10 +1521,12 @@ func (a *API) rsvpEvent(w http.ResponseWriter, r *http.Request, c *reqCtx) error
 		return err
 	}
 	var targets []*store.CalendarEvent
+	scope := r.URL.Query().Get("scope")
 	switch {
-	case !row.RecurrenceID.IsZero():
+	case !row.RecurrenceID.IsZero() && scope != "all":
+		// A changed instance is answered alone unless all are.
 		targets = []*store.CalendarEvent{row}
-	case r.URL.Query().Get("scope") == "this" && !instance.IsZero() && master != nil && master.RRule != "":
+	case scope == "this" && !instance.IsZero() && master != nil && master.RRule != "":
 		o := overrideOf(rows, instance)
 		if o == nil {
 			o = cloneEvent(master)

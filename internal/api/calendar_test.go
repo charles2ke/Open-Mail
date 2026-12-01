@@ -471,6 +471,42 @@ func TestMeetingInvitations(t *testing.T) {
 	}
 }
 
+func TestRecurringInvitationAnswers(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, Options{})
+	e.user("alice@example.test", false)
+	e.user("bob@example.test", false)
+	alice, bob := e.login("alice@example.test"), e.login("bob@example.test")
+	start := time.Date(2030, 3, 4, 14, 0, 0, 0, time.UTC)
+	alice.must("POST", "/api/calendar/events", map[string]any{"title": "Weekly", "start": start, "end": start.Add(time.Hour),
+		"rrule": "FREQ=WEEKLY;COUNT=3", "guests": []map[string]string{{"email": "bob@example.test"}}}, nil)
+	e.d.ProcessQueue(ctx)
+	from, to := start.Add(-time.Hour), start.AddDate(0, 0, 21)
+	answers := func(step string, want ...string) []*eventView {
+		t.Helper()
+		evs := bob.events(from, to, "")
+		got := make([]string, 0, len(evs))
+		for _, v := range evs {
+			got = append(got, v.MyStatus)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s:\n got %q\nwant %q", step, got, want)
+		}
+		return evs
+	}
+	evs := answers("invited", store.PartNeedsAction, store.PartNeedsAction, store.PartNeedsAction)
+
+	// Bob declines the second meeting only, which changes that instance.
+	bob.must("POST", eventPath(evs[1].ID, "/rsvp"+instanceQuery("this", *evs[1].Instance)), map[string]string{"status": store.PartDeclined}, nil)
+	evs = answers("one declined", store.PartNeedsAction, store.PartDeclined, store.PartNeedsAction)
+	changed := evs[1].ID
+	bob.must("POST", eventPath(changed, "/rsvp?scope=this"), map[string]string{"status": store.PartTentative}, nil)
+	answers("changed instance answered", store.PartNeedsAction, store.PartTentative, store.PartNeedsAction)
+	// Answering all of them from the changed instance answers the series.
+	bob.must("POST", eventPath(changed, "/rsvp?scope=all"), map[string]string{"status": store.PartAccepted}, nil)
+	answers("all accepted", store.PartAccepted, store.PartAccepted, store.PartAccepted)
+}
+
 func TestRecurringEventScopes(t *testing.T) {
 	e := newEnv(t, Options{})
 	e.user("alice@example.test", false)
