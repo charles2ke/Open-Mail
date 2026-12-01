@@ -331,6 +331,10 @@ CREATE TABLE event_attendees (
 	pos INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (event_id, email)
 ) WITHOUT ROWID;
+
+-- Whether the From address of mail from the internet whose local delivery
+-- is retried passed DMARC.
+ALTER TABLE queue ADD COLUMN from_verified INTEGER NOT NULL DEFAULT 0;
 `
 
 var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}

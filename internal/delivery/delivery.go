@@ -160,6 +160,10 @@ type Inbound struct {
 	// SenderVerified reports that the envelope sender passed SPF or DKIM
 	// (or is a local user), so automatic replies reach the real sender.
 	SenderVerified bool
+	// FromVerified reports that the From address passed DMARC (or is a
+	// local user's), so calendar invitations and replies in the message
+	// can be applied to the user's calendar.
+	FromVerified bool
 }
 
 // DeliverLocal stores a message in the mailbox of u, applying blocked and
@@ -244,9 +248,18 @@ func (d *Deliverer) DeliverLocal(ctx context.Context, u *store.User, in *Inbound
 	if err != nil {
 		return nil, err
 	}
+	trusted := mb.SpecialUse != store.SpecialJunk && mb.SpecialUse != store.SpecialTrash
+	autoReply := true
+	// Invitations must come from their organizer and replies from the
+	// guest, which only an authenticated From address shows.
+	if trusted && in.FromVerified {
+		if autoReply, err = d.processCalendar(ctx, u, p, in.Raw); err != nil {
+			d.log.Warn("applying calendar message failed", "user", u.Email, "err", err)
+		}
+	}
 	// Replying to forged senders would send mail with content chosen by
 	// whoever forged them to third parties (backscatter).
-	if in.SenderVerified && mb.SpecialUse != store.SpecialJunk && mb.SpecialUse != store.SpecialTrash {
+	if trusted && in.SenderVerified && autoReply {
 		if err := d.maybeVacationReply(ctx, u, p, in.MailFrom); err != nil {
 			d.log.Warn("vacation reply failed", "user", u.Email, "err", err)
 		}

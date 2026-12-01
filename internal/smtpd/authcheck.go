@@ -107,6 +107,10 @@ func (v *authVerdict) senderVerified(mailFrom string) bool {
 	return false
 }
 
+// fromVerified reports whether the From address is authenticated, that is
+// whether the message passed DMARC.
+func (v *authVerdict) fromVerified() bool { return v.dmarc == authres.ResultPass }
+
 func hasSignedFrom(v *dkim.Verification) bool {
 	for _, name := range v.HeaderKeys {
 		if strings.EqualFold(name, "from") {

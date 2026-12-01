@@ -95,7 +95,7 @@ func (m *mxSession) Data(r io.Reader) error {
 	var prepend []string
 	// Without inbound checks the administrator trusts the senders, for
 	// example because a filtering gateway receives mail first.
-	spam, senderVerified := false, true
+	spam, senderVerified, fromVerified := false, true, true
 	if s.opts.AuthChecks {
 		fromDomain := email.DomainOf(p.PrimaryFrom().Address)
 		v := s.checkAuth(ctx, ip, helo, m.from, raw, p, fromDomain != "" && s.st.IsLocalDomain(ctx, fromDomain))
@@ -105,6 +105,7 @@ func (m *mxSession) Data(r io.Reader) error {
 			return smtpErr(550, smtp.EnhancedCode{5, 7, 1}, "Message rejected due to the "+v.reason)
 		}
 		spam, senderVerified = v.spam, v.senderVerified(m.from)
+		fromVerified = v.fromVerified()
 		if spam {
 			logger = logger.With("spam", v.reason)
 		}
@@ -147,7 +148,8 @@ func (m *mxSession) Data(r io.Reader) error {
 	var failed []string
 	quotaOnly := true
 	for _, u := range m.users {
-		_, err := s.d.DeliverLocal(ctx, u, &delivery.Inbound{Raw: final, MailFrom: m.from, Spam: spam, SenderVerified: senderVerified})
+		_, err := s.d.DeliverLocal(ctx, u, &delivery.Inbound{Raw: final, MailFrom: m.from, Spam: spam,
+			SenderVerified: senderVerified, FromVerified: fromVerified})
 		if err == nil {
 			delivered++
 			continue
@@ -169,7 +171,7 @@ func (m *mxSession) Data(r io.Reader) error {
 		// refused any more; retry the rest from the queue, which bounces
 		// the message if delivery keeps failing.
 		_, err := s.st.Enqueue(ctx, &store.QueueEntry{MailFrom: m.from, MessageID: p.MessageID, Subject: p.Subject, Data: final,
-			Spam: spam, SenderVerified: senderVerified}, failed, s.now().Add(time.Minute))
+			Spam: spam, SenderVerified: senderVerified, FromVerified: fromVerified}, failed, s.now().Add(time.Minute))
 		if err != nil {
 			logger.Error("queueing failed local deliveries failed", "err", err)
 			return errTempFailure
