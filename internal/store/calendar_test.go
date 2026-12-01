@@ -88,6 +88,23 @@ func TestCalendarsAndSharing(t *testing.T) {
 	if err != nil || len(bcals) != 2 || bcals[1].ID != work.ID || bcals[1].Role != RoleWrite || bcals[1].OwnerEmail != "alice@example.com" || bcals[1].IsDefault {
 		t.Fatalf("bob's calendars = %+v, %v", bcals, err)
 	}
+	// Bob sees that a calendar is Alice's default, and can still remove it
+	// from his list.
+	if _, _, err := s.ShareCalendar(ctx, alice.ID, def, "bob@example.com", RoleRead); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.GetCalendar(ctx, bob.ID, def); err != nil || !c.IsDefault || c.Role != RoleRead {
+		t.Fatalf("bob sees alice's default calendar as %+v, %v", c, err)
+	}
+	if err := s.DeleteCalendar(ctx, bob.ID, def); err != nil {
+		t.Fatalf("bob removing alice's default calendar: %v", err)
+	}
+	if _, err := s.GetCalendar(ctx, bob.ID, def); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("bob still sees alice's default calendar: %v", err)
+	}
+	if _, err := s.GetCalendar(ctx, alice.ID, def); err != nil {
+		t.Fatalf("alice's default calendar after bob removed it: %v", err)
+	}
 	// Bob only changes the color he sees the calendar in.
 	if err := s.UpdateCalendar(ctx, bob.ID, work.ID, CalendarInput{Name: "Mine", Color: "#00ff00"}); err != nil {
 		t.Fatal(err)

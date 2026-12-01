@@ -88,7 +88,10 @@ type Calendar struct {
 	// calendar shared with them.
 	Color       string `json:"color"`
 	Description string `json:"description"`
-	IsDefault   bool   `json:"is_default"`
+	// IsDefault marks the owner's default calendar, which cannot be
+	// deleted. Users it is shared with see it too, to name it after the
+	// owner.
+	IsDefault bool `json:"is_default"`
 	// HolidayRegion is set for holiday calendars, which show the public
 	// holidays of a country and hold no events.
 	HolidayRegion string `json:"holiday_region"`
@@ -111,7 +114,7 @@ func (c *Calendar) CanSeeDetails() bool { return c.Role != RoleFreeBusy }
 // calendarQuery selects the calendars visible to the user ?1.
 const calendarQuery = `SELECT c.id, c.user_id, o.email, o.display_name, c.name,
 	CASE WHEN c.user_id != ?1 AND s.color != '' THEN s.color ELSE c.color END,
-	c.description, CASE WHEN c.user_id = ?1 THEN c.is_default ELSE 0 END, c.holiday_region,
+	c.description, c.is_default, c.holiday_region,
 	CASE WHEN c.user_id = ?1 THEN 'owner' ELSE s.role END,
 	CASE WHEN c.user_id = ?1 THEN COALESCE(c.feed_token, '') ELSE '' END, c.created_at
 	FROM calendars c JOIN users o ON o.id = c.user_id
