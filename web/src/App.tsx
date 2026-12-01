@@ -1,7 +1,8 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil } from "lucide-react";
+import { Pencil, Plus } from "lucide-react";
 import { api, onUnauthorized, setCSRFToken } from "./api";
+import { useCalendar } from "./calendarContext";
 import { useEventStream, useHotkeys, useMediaQuery, usePersistentState } from "./hooks";
 import { keys, useLabels, useMailboxes } from "./queries";
 import { navigate, useLocation } from "./router";
@@ -11,6 +12,7 @@ import { displayName } from "./util";
 import { mailHref, parseRoute, viewTitles, type Route } from "./views";
 import { AdminPage } from "./components/Admin";
 import { LoginPage, SetupPage } from "./components/Auth";
+import { CalendarPage, CalendarProvider, CalendarSidebar } from "./components/Calendar";
 import { Spinner } from "./components/common";
 import { ComposerProvider, useComposer } from "./components/Composer";
 import { ContactsPage } from "./components/Contacts";
@@ -130,7 +132,9 @@ function SignedIn({ info, user, settings, onSignedOut }: { info: SessionInfo; us
     <SessionProvider value={value}>
       <ComposerProvider>
         <ErrorBoundary>
-          <Shell onSignedOut={onSignedOut} />
+          <CalendarProvider>
+            <Shell onSignedOut={onSignedOut} />
+          </CalendarProvider>
         </ErrorBoundary>
       </ComposerProvider>
     </SessionProvider>
@@ -145,6 +149,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
   const route = useMemo(() => parseRoute(loc), [loc]);
   const qc = useQueryClient();
   const composer = useComposer();
+  const calendar = useCalendar();
   const { mailboxes } = useMailboxes();
   const { labels } = useLabels();
   const narrow = useMediaQuery("(max-width: 800px)");
@@ -172,8 +177,10 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
     document.title = `${title} - ${user.email} - TitoMail`;
   }, [title, user.email]);
 
+  const newEvent = () => calendar.newEvent({ day: route.section === "calendar" ? (route.date ?? undefined) : undefined });
+
   useHotkeys({
-    c: () => composer.compose(),
+    c: () => (route.section === "calendar" ? newEvent() : composer.compose()),
     "?": () => setShortcuts(true),
     "g i": () => navigate("/mail/inbox"),
     "g s": () => navigate("/mail/starred"),
@@ -181,6 +188,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
     "g d": () => navigate("/mail/drafts"),
     "g a": () => navigate("/mail/all"),
     "g c": () => navigate("/contacts"),
+    "g k": () => navigate("/calendar"),
   });
 
   const notify = useNewMailNotifications(inbox?.id, settings);
@@ -196,6 +204,12 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
       void qc.invalidateQueries({ queryKey: keys.message });
       void qc.invalidateQueries({ queryKey: keys.outbox });
     }
+    if (ev.calendar) {
+      void qc.invalidateQueries({ queryKey: keys.calendars });
+      void qc.invalidateQueries({ queryKey: keys.events });
+      // Invitation cards show the reply the calendar has.
+      void qc.invalidateQueries({ queryKey: keys.message });
+    }
     if (ev.added?.length) notify(ev.added);
   }, onSignedOut);
 
@@ -203,6 +217,9 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
   switch (route.section) {
     case "mail":
       content = <MailPage route={route} />;
+      break;
+    case "calendar":
+      content = <CalendarPage route={route} />;
       break;
     case "settings":
       content = <SettingsPage tab={route.tab} />;
@@ -229,11 +246,15 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
       />
       <div className="app-body">
         <div className={"sidebar-wrap" + (narrow ? " drawer" : "") + (drawer ? " open" : "")}>
-          <Sidebar
-            current={route.section === "mail" ? route.view : null}
-            collapsed={!narrow && collapsed}
-            onNavigate={() => setDrawer(false)}
-          />
+          {route.section === "calendar" ? (
+            <CalendarSidebar route={route} collapsed={!narrow && collapsed} onNavigate={() => setDrawer(false)} />
+          ) : (
+            <Sidebar
+              current={route.section === "mail" ? route.view : null}
+              collapsed={!narrow && collapsed}
+              onNavigate={() => setDrawer(false)}
+            />
+          )}
         </div>
         {narrow && drawer && <div className="scrim" onClick={() => setDrawer(false)} aria-hidden="true" />}
         <main id="main" className="app-main" tabIndex={-1}>
@@ -244,6 +265,12 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
         <button className="compose-btn compose-fab" onClick={() => composer.compose()}>
           <Pencil size={20} />
           <span>Compose</span>
+        </button>
+      )}
+      {narrow && route.section === "calendar" && (
+        <button className="compose-btn compose-fab" onClick={newEvent}>
+          <Plus size={20} />
+          <span>Create</span>
         </button>
       )}
       {shortcuts && <ShortcutsHelp onClose={() => setShortcuts(false)} />}
@@ -259,6 +286,8 @@ function pageTitle(route: Route, mailboxes: Mailbox[], labels: Label[]): string 
       return "Contacts";
     case "admin":
       return "Administration";
+    case "calendar":
+      return "Calendar";
     case "redirect":
       return "TitoMail";
   }

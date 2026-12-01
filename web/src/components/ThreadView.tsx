@@ -38,6 +38,7 @@ import { ActionBar } from "./ActionBar";
 import { Avatar, Chip, EmptyState, Spinner } from "./common";
 import { useComposer } from "./Composer";
 import { useDialogs } from "./Dialog";
+import { InviteCard } from "./InviteCard";
 import { Menu, Popover } from "./Menu";
 import { MessageBody } from "./MessageBody";
 import { useToast } from "./Toasts";
@@ -714,6 +715,13 @@ function ExpandedMessage({ m, isOnly, laterIds, onCollapse, onGone }: ExpandedPr
         </Banner>
       )}
 
+      {v?.invite && (
+        <InviteCard
+          messageId={m.id}
+          invite={v.invite}
+          onChange={(invite) => qc.setQueryData<MessageView>([...keys.message, m.id, remote], (old) => old && { ...old, invite })}
+        />
+      )}
       <div className="msg-body">
         {q.isLoading ? (
           <Spinner />

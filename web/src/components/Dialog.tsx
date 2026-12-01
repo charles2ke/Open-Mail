@@ -18,10 +18,12 @@ interface ModalProps {
   footer?: ReactNode;
   wide?: boolean;
   className?: string;
+  /** Buttons shown in the header, before the close button. */
+  actions?: ReactNode;
 }
 
 /** An accessible modal dialog rendered on top of the page. */
-export function Modal({ title, onClose, children, footer, wide, className }: ModalProps) {
+export function Modal({ title, onClose, children, footer, wide, className, actions }: ModalProps) {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -68,6 +70,7 @@ export function Modal({ title, onClose, children, footer, wide, className }: Mod
       >
         <div className="modal-head">
           <h2>{title}</h2>
+          {actions}
           <button className="icon-btn" aria-label="Close" onClick={onClose}>
             <X size={20} />
           </button>

@@ -4,7 +4,7 @@ const groups: { title: string; keys: [string, string][] }[] = [
   {
     title: "Anywhere",
     keys: [
-      ["c", "Compose"],
+      ["c", "Compose, or create an event in Calendar"],
       ["/", "Search mail"],
       ["?", "Show keyboard shortcuts"],
       ["g then i", "Go to Inbox"],
@@ -13,6 +13,19 @@ const groups: { title: string; keys: [string, string][] }[] = [
       ["g then d", "Go to Drafts"],
       ["g then a", "Go to All mail"],
       ["g then c", "Go to Contacts"],
+      ["g then k", "Go to Calendar"],
+    ],
+  },
+  {
+    title: "Calendar",
+    keys: [
+      ["t", "Go to today"],
+      ["j or n", "Next day, week or month"],
+      ["k or p", "Previous day, week or month"],
+      ["d", "Day view"],
+      ["w", "Week view"],
+      ["m", "Month view"],
+      ["a", "Schedule view"],
     ],
   },
   {

@@ -28,6 +28,25 @@ export interface Vacation {
 
 export type ReadingPane = "right" | "bottom" | "none";
 export type Theme = "system" | "light" | "dark";
+export type CalendarViewName = "day" | "week" | "month" | "schedule";
+
+export interface ZoneLabel {
+  zone: string;
+  label: string;
+}
+
+export interface CalendarSettings {
+  /** IANA time zone the calendar is shown in; empty until first set. */
+  time_zone: string;
+  /** Up to three more zones for the day and week views and the world clock. */
+  extra_zones: ZoneLabel[] | null;
+  /** 0 (Sunday), 1 (Monday) or 6 (Saturday). */
+  week_start: number;
+  /** Length of new events in minutes. */
+  default_duration: number;
+  default_view: CalendarViewName;
+  auto_add_invites: "all" | "known" | "none";
+}
 
 export interface Settings {
   signature: string;
@@ -40,6 +59,7 @@ export interface Settings {
   undo_send_seconds: number;
   desktop_notifications: boolean;
   vacation: Vacation;
+  calendar: CalendarSettings;
 }
 
 export interface SessionInfo {
@@ -176,6 +196,7 @@ export interface MessageView extends Message {
   unsubscribe?: string;
   auth?: AuthSummary;
   sender?: Address;
+  invite?: Invite;
 }
 
 export interface Thread {
@@ -385,4 +406,151 @@ export interface ChangeEvent {
   mailboxes: boolean;
   messages: boolean;
   added: number[] | null;
+  calendar?: boolean;
+}
+
+export type CalendarRole = "owner" | "write" | "read" | "freebusy";
+
+export interface Calendar {
+  id: number;
+  owner_email: string;
+  owner_name: string;
+  name: string;
+  /** The owner's color, or the color picked for a calendar shared with the user. */
+  color: string;
+  description: string;
+  is_default: boolean;
+  /** Set for holiday calendars, which show the public holidays of a country. */
+  holiday_region: string;
+  role: CalendarRole;
+  created_at: string;
+  can_edit: boolean;
+  has_feed: boolean;
+}
+
+export interface CalendarShare {
+  email: string;
+  name: string;
+  role: Exclude<CalendarRole, "owner">;
+}
+
+export interface CalendarSharing {
+  shares: CalendarShare[];
+  /** Secret iCalendar address; empty while the feed is off. */
+  feed_url: string;
+}
+
+export interface HolidayRegion {
+  code: string;
+  name: string;
+}
+
+export type PartStatus = "needs-action" | "accepted" | "declined" | "tentative";
+
+export interface EventGuest {
+  email: string;
+  name: string;
+  status: PartStatus;
+  optional: boolean;
+}
+
+export type EventKind = "event" | "out_of_office";
+export type OOFDecline = "" | "new" | "all";
+
+export interface CalendarEvent {
+  /** 0 for holidays, which are not stored. */
+  id: number;
+  calendar_id: number;
+  uid: string;
+  /** Original start of an instance of a recurring event. */
+  instance?: string;
+  kind: EventKind;
+  title: string;
+  description: string;
+  location: string;
+  start: string;
+  /** Exclusive; all-day events start and end at midnight UTC. */
+  end: string;
+  all_day: boolean;
+  time_zone: string;
+  rrule: string;
+  recurring: boolean;
+  /** The repeat rule in words. */
+  repeat: string;
+  busy: boolean;
+  status: "confirmed" | "tentative" | "cancelled";
+  organizer: string;
+  organizer_name: string;
+  /** The user's address among the guests when this is an invitation. */
+  invited_as: string;
+  my_status?: PartStatus;
+  guests: EventGuest[];
+  oof_decline: OOFDecline;
+  oof_message: string;
+  oof_reply: boolean;
+  holiday?: boolean;
+  /** Set when only free/busy information may be seen. */
+  private?: boolean;
+  can_edit: boolean;
+}
+
+export interface EventList {
+  events: CalendarEvent[];
+  more: boolean;
+}
+
+export interface EventInput {
+  calendar_id: number;
+  kind: EventKind;
+  title: string;
+  description: string;
+  location: string;
+  start: string;
+  end: string;
+  all_day: boolean;
+  time_zone: string;
+  rrule: string;
+  busy: boolean;
+  guests: { email: string; name: string; optional: boolean }[];
+  oof_decline: OOFDecline;
+  oof_message: string;
+  oof_reply: boolean;
+  notify: boolean;
+}
+
+export type EventScope = "all" | "this" | "following";
+
+export interface Invite {
+  method: "REQUEST" | "REPLY" | "CANCEL" | "PUBLISH" | string;
+  uid: string;
+  title: string;
+  start: string;
+  end: string;
+  all_day: boolean;
+  time_zone: string;
+  /** The time in words, in the event's time zone. */
+  when: string;
+  repeat?: string;
+  location: string;
+  organizer: string;
+  organizer_name: string;
+  guests: EventGuest[];
+  cancelled: boolean;
+  comment?: string;
+  reply_from?: string;
+  reply_status?: PartStatus;
+  /** The event in the user's calendar, 0 if it isn't there. */
+  event_id: number;
+  calendar_id: number;
+  my_status?: PartStatus;
+  /** The calendar has a newer version of the event. */
+  outdated: boolean;
+  can_respond: boolean;
+  can_add: boolean;
+}
+
+export interface ImportResult {
+  added: number;
+  updated: number;
+  skipped: number;
 }

@@ -1,5 +1,5 @@
 import type { Location } from "./router";
-import type { Label, ListView, Mailbox, SpecialUse } from "./types";
+import type { CalendarViewName, Label, ListView, Mailbox, SpecialUse } from "./types";
 
 export type SystemView = "inbox" | "starred" | "sent" | "drafts" | "archive" | "all" | "spam" | "trash" | "scheduled" | "search";
 
@@ -18,20 +18,35 @@ export interface MailRoute {
   page: number;
 }
 
+export interface CalendarRoute {
+  section: "calendar";
+  /** Null for the default view of the user's settings. */
+  view: CalendarViewName | null;
+  /** A date like 2030-12-25; null for today. */
+  date: string | null;
+}
+
 export type Route =
   | MailRoute
+  | CalendarRoute
   | { section: "settings"; tab: string }
   | { section: "contacts" }
   | { section: "admin"; tab: string }
   | { section: "redirect"; to: string };
 
 const systemViews: SystemView[] = ["inbox", "starred", "sent", "drafts", "archive", "all", "spam", "trash", "scheduled", "search"];
+const calendarViews: CalendarViewName[] = ["day", "week", "month", "schedule"];
 
 export function parseRoute(loc: Location): Route {
   const [section, ...rest] = loc.segments;
   if (section === "settings") return { section: "settings", tab: rest[0] ?? "general" };
   if (section === "contacts") return { section: "contacts" };
   if (section === "admin") return { section: "admin", tab: rest[0] ?? "overview" };
+  if (section === "calendar") {
+    const view = calendarViews.includes(rest[0] as CalendarViewName) ? (rest[0] as CalendarViewName) : null;
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rest[1] ?? "") && !Number.isNaN(Date.parse(rest[1])) ? rest[1] : null;
+    return { section: "calendar", view, date };
+  }
   if (section !== "mail") return { section: "redirect", to: "/mail/inbox" };
 
   let view: ViewRef | null = null;
@@ -56,6 +71,10 @@ export function parseRoute(loc: Location): Route {
 
 export function viewPath(v: ViewRef): string {
   return v.name === "folder" || v.name === "label" ? `/mail/${v.name}/${v.id}` : `/mail/${v.name}`;
+}
+
+export function calendarHref(view: CalendarViewName, date?: string | null): string {
+  return date ? `/calendar/${view}/${date}` : `/calendar/${view}`;
 }
 
 export function mailHref(v: ViewRef, opts: { open?: OpenItem; q?: string; page?: number } = {}): string {

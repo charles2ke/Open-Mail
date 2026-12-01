@@ -1,12 +1,14 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Filter as FilterIcon, Folder, Pencil, Plus, Tag, Trash2 } from "lucide-react";
+import { Filter as FilterIcon, Folder, Pencil, Plus, Tag, Trash2, X } from "lucide-react";
 import { api } from "../api";
+import { calendarSettingsOf } from "../calendarContext";
+import { allZones, browserZone, zoneCity, zoneOption } from "../calendarTime";
 import { useFolderActions } from "../folderActions";
 import { keys, useLabels, useMailboxes } from "../queries";
 import { Link } from "../router";
 import { useSession } from "../session";
-import type { Filter, Label, Mailbox, Settings as SettingsT, Vacation, WebSession } from "../types";
+import type { CalendarSettings, CalendarViewName, Filter, Label, Mailbox, Settings as SettingsT, Vacation, WebSession, ZoneLabel } from "../types";
 import { describeBrowser, formatBytes, fullDate, plural, relativeTime, toLocalInput } from "../util";
 import { folderTree } from "../views";
 import { CopyButton, EmptyState, Spinner } from "./common";
@@ -18,6 +20,7 @@ import { useToast } from "./Toasts";
 const tabs = [
   { id: "general", label: "General" },
   { id: "vacation", label: "Out of office" },
+  { id: "calendar", label: "Calendar" },
   { id: "filters", label: "Filters" },
   { id: "labels", label: "Labels & folders" },
   { id: "senders", label: "Blocked & trusted" },
@@ -48,6 +51,7 @@ export function SettingsPage({ tab }: { tab: string }) {
       <div className="page-body">
         {current === "general" && <GeneralTab />}
         {current === "vacation" && <VacationTab />}
+        {current === "calendar" && <CalendarTab />}
         {current === "filters" && <FiltersTab />}
         {current === "labels" && <LabelsTab />}
         {current === "senders" && <SendersTab />}
@@ -297,7 +301,12 @@ function VacationTab() {
     <form className="settings-form" onSubmit={save}>
       <Row
         title="Automatic replies"
-        hint="Replies to incoming mail while you're away. Each sender gets the reply at most once every 4 days; mailing lists and automated mail never get one."
+        hint={
+          <>
+            Replies to incoming mail while you're away. Each sender gets the reply at most once every 4 days; mailing lists and automated mail
+            never get one. To decline meetings too, add an <Link to="/calendar">out-of-office event</Link> to your calendar.
+          </>
+        }
       >
         <Radios
           name="vac"
@@ -350,6 +359,164 @@ function VacationTab() {
         </Row>
       </fieldset>
       <SaveBar dirty={dirty} saving={saving} onCancel={() => setV(session.settings.vacation)} />
+    </form>
+  );
+}
+
+/** A time zone picker that keeps zones the browser doesn't list, such as aliases. */
+function ZoneSelect({ value, label, exclude, onChange }: { value: string; label: string; exclude?: string[]; onChange: (zone: string) => void }) {
+  const now = Date.now();
+  const list = allZones().filter((z) => z === value || !exclude?.includes(z));
+  if (!list.includes(value)) list.unshift(value);
+  return (
+    <select className="zone-select" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
+      {list.map((z) => (
+        <option key={z} value={z}>
+          {zoneOption(z, now)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const durations = [15, 30, 45, 60, 90, 120];
+
+function durationLabel(min: number): string {
+  if (min < 60 || min % 30) return `${min} minutes`;
+  return min === 60 ? "1 hour" : `${min / 60} hours`;
+}
+
+const suggestedZones = ["UTC", "America/New_York", "Europe/London", "Asia/Tokyo", "Australia/Sydney"];
+
+function CalendarTab() {
+  const session = useSession();
+  const toast = useToast();
+  const saved = calendarSettingsOf(session.settings);
+  const [draft, setDraft] = useState<CalendarSettings>(saved);
+  const [saving, setSaving] = useState(false);
+  const device = browserZone();
+  const primary = draft.time_zone || device;
+  const extra = draft.extra_zones ?? [];
+  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const set = <K extends keyof CalendarSettings>(k: K, v: CalendarSettings[K]) => setDraft((d) => ({ ...d, [k]: v }));
+  const setExtra = (i: number, z: Partial<ZoneLabel>) => set("extra_zones", extra.map((x, j) => (j === i ? { ...x, ...z } : x)));
+
+  const addZone = () => {
+    const used = new Set([primary, ...extra.map((z) => z.zone)]);
+    const zone = suggestedZones.find((z) => !used.has(z)) ?? allZones().find((z) => !used.has(z)) ?? "UTC";
+    set("extra_zones", [...extra, { zone, label: "" }]);
+  };
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const zones = extra.map((z) => ({ zone: z.zone, label: z.label.trim() }));
+      const s = await session.saveSettings({ calendar: { ...draft, extra_zones: zones } });
+      setDraft(calendarSettingsOf(s));
+      toast.show({ message: "Settings saved." });
+    } catch (err) {
+      toast.error(err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const durationList = durations.includes(draft.default_duration) ? durations : [...durations, draft.default_duration].sort((a, b) => a - b);
+  return (
+    <form className="settings-form" onSubmit={save}>
+      <Row
+        title="Time zone"
+        hint={
+          <>
+            Events are shown in this time zone. Your device uses {zoneCity(device)} time.{" "}
+            {primary !== device && (
+              <button type="button" className="link-btn" onClick={() => set("time_zone", device)}>
+                Use device time zone
+              </button>
+            )}
+          </>
+        }
+      >
+        <ZoneSelect label="Primary time zone" value={primary} onChange={(z) => set("time_zone", z)} />
+      </Row>
+      <Row title="World clock" hint="Up to three more time zones, shown beside the day and week views and in the calendar sidebar.">
+        <div className="zone-list">
+          {extra.map((z, i) => (
+            <div className="zone-row" key={i}>
+              <ZoneSelect
+                label={`Time zone ${i + 2}`}
+                value={z.zone}
+                exclude={[primary, ...extra.filter((_, j) => j !== i).map((o) => o.zone)]}
+                onChange={(zone) => setExtra(i, { zone })}
+              />
+              <input
+                aria-label={`Label for time zone ${i + 2}`}
+                placeholder={zoneCity(z.zone)}
+                maxLength={40}
+                value={z.label}
+                onChange={(e) => setExtra(i, { label: e.target.value })}
+              />
+              <button
+                type="button"
+                className="icon-btn small"
+                aria-label={`Remove ${z.label.trim() || zoneCity(z.zone)}`}
+                title="Remove"
+                onClick={() => set("extra_zones", extra.filter((_, j) => j !== i))}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          ))}
+          {extra.length < 3 && (
+            <button type="button" className="btn small" onClick={addZone}>
+              <Plus size={16} /> Add time zone
+            </button>
+          )}
+        </div>
+      </Row>
+      <Row title="Start of the week">
+        <select aria-label="Start of the week" value={draft.week_start} onChange={(e) => set("week_start", Number(e.target.value))}>
+          <option value={0}>Sunday</option>
+          <option value={1}>Monday</option>
+          <option value={6}>Saturday</option>
+        </select>
+      </Row>
+      <Row title="Default event duration">
+        <select aria-label="Default event duration" value={draft.default_duration} onChange={(e) => set("default_duration", Number(e.target.value))}>
+          {durationList.map((n) => (
+            <option key={n} value={n}>
+              {durationLabel(n)}
+            </option>
+          ))}
+        </select>
+      </Row>
+      <Row title="Default view" hint="What Calendar opens with.">
+        <Radios<CalendarViewName>
+          name="cal-view"
+          value={draft.default_view}
+          onChange={(v) => set("default_view", v)}
+          options={[
+            { value: "day", label: "Day" },
+            { value: "week", label: "Week" },
+            { value: "month", label: "Month" },
+            { value: "schedule", label: "Schedule" },
+          ]}
+        />
+      </Row>
+      <Row title="Invitations" hint="Invitations always arrive in your inbox, where you can answer them. Answering adds them to your calendar.">
+        <Radios<CalendarSettings["auto_add_invites"]>
+          name="cal-invites"
+          value={draft.auto_add_invites}
+          onChange={(v) => set("auto_add_invites", v)}
+          options={[
+            { value: "all", label: "Add invitations to my calendar as they arrive" },
+            { value: "known", label: "Only add invitations from my contacts and people on this server" },
+            { value: "none", label: "Only add invitations when I answer them" },
+          ]}
+        />
+      </Row>
+      <SaveBar dirty={dirty} saving={saving} onCancel={() => setDraft(saved)} />
     </form>
   );
 }
