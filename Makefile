@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 GOFLAGS_BUILD := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 BIN := bin/titomail
 
-.PHONY: all web build test e2e run docker clean
+.PHONY: all web build test e2e screenshots run docker clean
 
 all: build
 
@@ -32,6 +32,16 @@ test:
 # Chrome instead of Playwright's Chromium ("npx playwright install chromium").
 e2e: build e2e/node_modules/.package-lock.json
 	cd e2e && npx playwright test
+
+# Screenshots from the last "make e2e" that the README and the project page
+# (docs/index.html) show.
+SCREENSHOTS := 04-conversation 05-compose 15-dark-mode 18-admin-dns 20-mobile-inbox 21-mobile-conversation 25-admin-audit-log \
+	26-calendar-week 27-calendar-new-meeting 28-calendar-invitation 29-calendar-event-details 30-calendar-month \
+	31-calendar-sharing 32-calendar-out-of-office 33-settings-calendar 34-mobile-calendar
+
+screenshots:
+	mkdir -p docs/screenshots
+	cp $(SCREENSHOTS:%=e2e/screenshots/%.png) docs/screenshots/
 
 # Run a local development server on http://localhost:8080. Mail stays on
 # this machine; the log shows a link to create the first account.

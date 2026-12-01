@@ -1,8 +1,12 @@
 # TitoMail
 
-TitoMail is a self-hosted email server with a webmail client. It is a single Go binary that receives and sends mail over SMTP,
+TitoMail is a self-hosted email server with a webmail client and a calendar. It is a single Go binary that receives and sends mail over SMTP,
 serves IMAP to desktop and phone mail apps, and embeds a React web interface.
 Everything is stored in one SQLite database.
+
+Project page: <https://charles2ke.github.io/TitoMail/>
+
+![The TitoMail calendar's week view, with London and Tokyo times beside the hours and a world clock](docs/screenshots/26-calendar-week.png)
 
 ## Features
 
@@ -26,6 +30,41 @@ Everything is stored in one SQLite database.
   reading pane on the right or below, and a phone layout.
 - HTML email is sanitized and shown in a sandboxed frame. External images
   are blocked until you allow them.
+
+**Calendar**
+
+- Day, week, month and schedule views. You can have several calendars,
+  each with its own color, and show or hide each one.
+- Events that repeat daily, weekly, monthly, yearly or by a custom rule. A
+  change can apply to one occurrence, to it and the following ones, or to
+  all of them.
+- Meetings with guests:
+  - guests are sent standard iCalendar email invitations (iMIP);
+  - they are sent updates and cancellations when the meeting changes;
+  - their answers are recorded in the event.
+- Invitations you receive show the event in the message, with Yes, No and
+  Maybe buttons. They can be added to your calendar as they arrive, only
+  when they come from your contacts or people on the same server, or only
+  once you answer.
+- Sharing with other people on the server. Each person can see only when
+  you are busy, see all event details, or make changes.
+- A secret address that other calendar apps can subscribe to, and import
+  and export of `.ics` files.
+- Holiday calendars for Australia, Canada, France, Germany, Ireland, Kenya,
+  the Netherlands, South Africa, the United Kingdom (England and Wales)
+  and the United States.
+- Out of office:
+  - blocks the time in your calendar;
+  - declines invitations to meetings during that time with your message,
+    either only new invitations or the ones you already have too;
+  - can reply to email with the same message.
+- Time zones:
+  - the calendar is shown in your own time zone;
+  - up to three more zones appear beside the day and week views and in a
+    world clock;
+  - each event can have its own time zone.
+- Keyboard shortcuts for moving between days, weeks and months and for
+  changing views.
 
 **Mail server**
 
@@ -58,6 +97,25 @@ Everything is stored in one SQLite database.
 - Online backups, a readiness check for load balancers and container
   health checks, and JSON logs.
 - Passwords can be read from files, such as Docker or Kubernetes secrets.
+
+## Screenshots
+
+These come from the [end-to-end tests](e2e/tests). Select an image to see it
+at full size.
+
+| A new meeting with guests | The invitation in a guest's inbox |
+|---|---|
+| ![The new event form with a title, a time, two guests, a location and a description](docs/screenshots/27-calendar-new-meeting.png) | ![An invitation email with the event details and Yes, No and Maybe buttons](docs/screenshots/28-calendar-invitation.png) |
+| **Month view with a holiday calendar** | **Sharing and the secret address** |
+| ![The month view with a daily standup, other meetings, and Christmas Day and New Year's Day from a holiday calendar](docs/screenshots/30-calendar-month.png) | ![The calendar's sharing settings: a person who can see all event details, the secret iCal address, and import and export](docs/screenshots/31-calendar-sharing.png) |
+| **Out of office** | **Time zones and world clock** |
+| ![The out-of-office form that declines new invitations and replies to email with a message](docs/screenshots/32-calendar-out-of-office.png) | ![Calendar settings with the time zone, two more zones for the world clock, and how invitations are added](docs/screenshots/33-settings-calendar.png) |
+| **Conversation view** | **Dark theme** |
+| ![A conversation of two messages in the reading pane](docs/screenshots/04-conversation.png) | ![The inbox and a message in the dark theme](docs/screenshots/15-dark-mode.png) |
+
+| Calendar on a phone | Inbox on a phone | A message on a phone |
+|---|---|---|
+| ![The calendar's day view on a phone](docs/screenshots/34-mobile-calendar.png) | ![The inbox on a phone](docs/screenshots/20-mobile-inbox.png) | ![A message with an image attachment on a phone](docs/screenshots/21-mobile-conversation.png) |
 
 ## Quick start (local)
 
@@ -228,6 +286,24 @@ TitoMail publishes these settings for apps that support automatic setup
 The username is your full email address, and the password is your TitoMail
 password.
 
+## Calendar apps
+
+TitoMail has no CalDAV server, but other calendar apps can show a TitoMail
+calendar:
+
+- **Subscribe** (read-only): in the calendar's **Settings and sharing**,
+  turn on the secret address, and add it in the other app (for example,
+  "From URL" in Google Calendar or "New Calendar Subscription" in Apple
+  Calendar). The address is based on `-public-url`. Anyone who has it can
+  see every event in the calendar, so don't share it. **Reset** makes a new
+  address and stops the old one from working.
+- **Copy**: export the calendar as an `.ics` file and import it into the
+  other app. You can also import `.ics` files into TitoMail.
+
+Invitations are standard iCalendar email messages (iMIP), the format other
+calendar apps use too. This hasn't been tried with other apps yet (see
+[Project status](#project-status)).
+
 ## Configuration
 
 Every option can be set with a flag or with an environment variable. Flags
@@ -291,7 +367,9 @@ Notes:
   link-local addresses, so that DNS records can't point the server at
   internal services. Such mail is retried and eventually bounced.
   `-outbound-allow-private` turns this off for test and internal networks.
-- Vacation replies only go to senders that passed SPF or DKIM. With
+- Vacation and out-of-office replies only go to senders that passed SPF
+  or DKIM. Calendar invitations, answers and cancellations in incoming mail
+  are only applied when the From address passed DMARC. With
   `-inbound-auth-checks=false`, every sender counts as verified.
 - `-session-idle-timeout` must be at least `5m` and at most
   `-session-lifetime`.
@@ -400,6 +478,14 @@ they are obtained again.
   is set. Sent messages must have a `From` address (and `Sender`, if
   present) that is the account's own address or one of its aliases.
 - The database and backups are readable only by the server's user.
+- Calendar invitations, answers and cancellations change the calendar only
+  when their From address passed DMARC (or is a user of the server), so
+  that nobody can change a meeting by pretending to be its organizer or a
+  guest. Those delivered to Spam or Trash are never applied. An invitation
+  that wasn't applied can still be added from its message, except in Spam.
+- A calendar's secret address is a random 32-character token. It stops
+  working when it is reset or turned off, or when the account is
+  disabled.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
@@ -409,6 +495,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 make          # build the web interface and bin/titomail
 make test     # go vet and Go tests (unit and integration) with the race detector
 make e2e      # Playwright end-to-end tests; screenshots go to e2e/screenshots
+make screenshots  # copy the README and project page screenshots from e2e/screenshots to docs/
 make run      # local development server
 make docker   # build the container image
 ```
@@ -425,6 +512,10 @@ Notes:
   interface's dependencies with `npm audit`, and runs CodeQL. It runs on
   pull requests, on pushes to `main` and weekly. Dependabot proposes
   dependency updates.
+- The `pages` workflow publishes `docs/` (the project page) to GitHub
+  Pages when it changes on `main`. After changing the web interface, run
+  `make e2e` and `make screenshots` to update its screenshots and the
+  README's.
 - The workflows build with the Go release named on the `toolchain` line of
   `go.mod`. Keep it on the latest patch release: `govulncheck` reports
   vulnerabilities in the standard library of older releases.
@@ -438,14 +529,17 @@ Code layout:
 | `internal/config` | Flags, environment variables and validation |
 | `internal/auth` | Password checks with brute-force throttling |
 | `internal/smtpd` | SMTP for MX and submission, and SPF/DKIM/DMARC checks |
-| `internal/delivery` | Local delivery, filters, vacation replies, and the outbound queue with DKIM, retries and bounces |
+| `internal/delivery` | Local delivery, filters, vacation replies, calendar invitations and answers, and the outbound queue with DKIM, retries and bounces |
 | `internal/imapd` | IMAP server |
 | `internal/api` | JSON API, live events, autoconfiguration and static files |
 | `internal/events` | Sends mailbox changes to connected web clients |
-| `internal/store` | SQLite storage, search and threading |
+| `internal/store` | SQLite storage, search, threading, and calendars and their sharing |
+| `internal/ical` | iCalendar reading and writing, repeat rules and time zones |
+| `internal/holidays` | Public holidays of the supported countries |
 | `internal/email` | MIME parsing, message building and HTML sanitizing |
 | `web` | React and TypeScript web interface |
 | `e2e` | Playwright tests |
+| `docs` | Project page published to GitHub Pages, and the screenshots |
 
 ## Project status
 
@@ -459,7 +553,8 @@ tested:
   - They read mail over IMAP and the web API, and use TLS with test
     certificates.
 - Playwright end-to-end tests of the web interface in Chrome, on desktop
-  and phone sizes.
+  and phone sizes. They include meetings between users of the same server:
+  invitations, answers, sharing and out of office.
 - The Docker image with the restrictions from `docker-compose.yml`:
   building, starting, the health check, backups, and basic SMTP, IMAP and
   HTTP responses.
@@ -469,6 +564,9 @@ Not tested yet:
 - Exchanging mail with real providers such as Gmail and Outlook.com.
 - Obtaining certificates from Let's Encrypt.
 - Using real mail apps such as Thunderbird, Apple Mail and Outlook.
+- Exchanging invitations with other calendar apps, such as Google
+  Calendar, Outlook and Apple Calendar, and subscribing to a secret
+  address from them.
 
 Reports and fixes are welcome.
 
@@ -477,7 +575,22 @@ Reports and fixes are welcome.
 - Junk detection relies on SPF, DKIM and DMARC results and your filters.
   There is no content or reputation scoring, and no virus scanning.
 - There is no POP3, JMAP, CalDAV/CardDAV, Exchange ActiveSync, two-factor
-  authentication or single sign-on.
+  authentication or single sign-on. Other calendar apps can only subscribe
+  to a calendar (read-only) or import it.
+- Calendar:
+  - calendars can only be shared with users of the same server, and they
+    aren't told by email;
+  - deleting a calendar doesn't send cancellations to the guests of its
+    meetings;
+  - an answer to one occurrence of a repeating meeting is only recorded
+    if that occurrence was changed;
+  - changing "this and following events" of a repeating event undoes the
+    changes made to single occurrences from that one on;
+  - out of office only declines invitations to meetings that don't
+    repeat;
+  - holiday calendars have the main nationwide holidays, not those of
+    states, provinces or regions, nor holidays that follow a lunar calendar
+    (such as Eid).
 - It runs on a single server with SQLite. It is meant for individuals,
   families and small organizations.
 - Deliverability to large providers depends on your IP address's
