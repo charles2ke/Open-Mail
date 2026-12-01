@@ -911,6 +911,8 @@ const auditActions: Record<string, string> = {
   "alias.delete": "Deleted alias",
   "queue.retry": "Retried delivery",
   "queue.delete": "Deleted from queue",
+  "calendar.share": "Shared calendar",
+  "calendar.unshare": "Stopped sharing calendar",
   backup: "Backed up",
 };
 

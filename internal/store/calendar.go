@@ -733,6 +733,10 @@ func (e *CalendarEvent) normalize() error {
 	return e.normalizePeople()
 }
 
+// Normalize validates the event and brings it into its stored form, as
+// storing it does.
+func (e *CalendarEvent) Normalize() error { return e.normalize() }
+
 func (e *CalendarEvent) normalizeExDates() {
 	if e.RRule == "" {
 		e.ExDates = nil

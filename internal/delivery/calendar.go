@@ -136,9 +136,9 @@ func EventsOfFirstUID(cal *ical.Calendar) []*ical.Event {
 	return out
 }
 
-// ownAddresses returns a function that reports whether an address belongs
+// OwnAddresses returns a function that reports whether an address belongs
 // to the user, with or without a +tag.
-func (d *Deliverer) ownAddresses(ctx context.Context, u *store.User) (func(string) bool, error) {
+func (d *Deliverer) OwnAddresses(ctx context.Context, u *store.User) (func(string) bool, error) {
 	own, err := d.st.SenderAddresses(ctx, u)
 	if err != nil {
 		return nil, err
@@ -468,7 +468,7 @@ func (d *Deliverer) ApplyRequest(ctx context.Context, u *store.User, from string
 			return nil, nil
 		}
 	}
-	isOwn, err := d.ownAddresses(ctx, u)
+	isOwn, err := d.OwnAddresses(ctx, u)
 	if err != nil {
 		return nil, err
 	}
