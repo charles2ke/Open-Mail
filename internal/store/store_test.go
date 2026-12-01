@@ -506,7 +506,8 @@ func TestScheduledQueueMigration(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	u := newTestUser(t, s, "me@example.com")
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE audit_log; ALTER TABLE queue DROP COLUMN spam; ALTER TABLE queue DROP COLUMN sender_verified;
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE event_attendees; DROP TABLE calendar_events; DROP TABLE calendar_shares; DROP TABLE calendars;
+		DROP TABLE audit_log; ALTER TABLE queue DROP COLUMN spam; ALTER TABLE queue DROP COLUMN sender_verified;
 		ALTER TABLE queue DROP COLUMN scheduled; UPDATE meta SET value = '1' WHERE key = 'schema_version'`); err != nil {
 		t.Fatal(err)
 	}

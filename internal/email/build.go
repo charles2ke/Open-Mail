@@ -38,6 +38,10 @@ type Outgoing struct {
 	Attachments []OutgoingAttachment
 	// Headers are additional header fields, e.g. Auto-Submitted.
 	Headers [][2]string
+	// Calendar is an iCalendar object sent as an iMIP (RFC 6047) part of
+	// the message body with method CalendarMethod.
+	Calendar       []byte
+	CalendarMethod string
 }
 
 // NewMessageID returns a new globally unique Message-ID (without brackets).
@@ -60,9 +64,12 @@ func (o *Outgoing) Build(includeBcc bool) ([]byte, error) {
 	if o.MessageID == "" {
 		o.MessageID = NewMessageID(domainOf(o.From.Address))
 	}
-	text := o.Text
-	if text == "" && o.HTML != "" {
-		text = HTMLToText(o.HTML)
+	text, html := o.Text, o.HTML
+	if text == "" && html != "" {
+		text = HTMLToText(html)
+	}
+	if len(o.Calendar) > 0 && html == "" {
+		html = TextToHTML(text)
 	}
 
 	var h gomail.Header
@@ -114,14 +121,29 @@ func (o *Outgoing) Build(includeBcc bool) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write([]byte(htmlDocument(o.HTML))); err != nil {
+		if _, err := w.Write([]byte(htmlDocument(html))); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		if len(o.Calendar) == 0 {
+			return nil
+		}
+		var ch gomail.InlineHeader
+		ch.SetContentType("text/calendar", map[string]string{"charset": "utf-8", "method": o.CalendarMethod})
+		w, err = iw.CreatePart(ch)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(o.Calendar); err != nil {
 			return err
 		}
 		return w.Close()
 	}
 
 	switch {
-	case len(o.Attachments) == 0 && o.HTML == "":
+	case len(o.Attachments) == 0 && html == "":
 		h.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
 		h.Set("Content-Transfer-Encoding", "quoted-printable")
 		w, err := gomail.CreateSingleInlineWriter(&buf, h)
@@ -150,7 +172,7 @@ func (o *Outgoing) Build(includeBcc bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if o.HTML == "" {
+		if html == "" {
 			var th gomail.InlineHeader
 			th.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
 			w, err := mw.CreateSingleInline(th)

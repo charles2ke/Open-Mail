@@ -53,6 +53,8 @@ const (
 	// UserChanged: the user was deleted, disabled or enabled, or their
 	// password changed. Logged-in connections must call RecheckUser.
 	UserChanged
+	// CalendarChanged: calendars or events visible to the user changed.
+	CalendarChanged
 )
 
 // Change describes a committed modification of a user's mail data.

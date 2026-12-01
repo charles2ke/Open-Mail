@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/charles2ke/TitoMail/internal/email"
+	"github.com/charles2ke/TitoMail/internal/ical"
 )
 
 // PasswordCost is the bcrypt cost used for new password hashes. Tests may
@@ -97,16 +99,77 @@ func (u *User) Address() email.Address {
 
 // Settings are per-user preferences for the web client.
 type Settings struct {
-	Signature            string   `json:"signature"`
-	ConversationView     bool     `json:"conversation_view"`
-	ReadingPane          string   `json:"reading_pane"`
-	Theme                string   `json:"theme"`
-	Density              string   `json:"density"`
-	PageSize             int      `json:"page_size"`
-	ExternalImages       string   `json:"external_images"`
-	UndoSendSeconds      int      `json:"undo_send_seconds"`
-	DesktopNotifications bool     `json:"desktop_notifications"`
-	Vacation             Vacation `json:"vacation"`
+	Signature            string           `json:"signature"`
+	ConversationView     bool             `json:"conversation_view"`
+	ReadingPane          string           `json:"reading_pane"`
+	Theme                string           `json:"theme"`
+	Density              string           `json:"density"`
+	PageSize             int              `json:"page_size"`
+	ExternalImages       string           `json:"external_images"`
+	UndoSendSeconds      int              `json:"undo_send_seconds"`
+	DesktopNotifications bool             `json:"desktop_notifications"`
+	Vacation             Vacation         `json:"vacation"`
+	Calendar             CalendarSettings `json:"calendar"`
+}
+
+// CalendarSettings are the user's calendar preferences.
+type CalendarSettings struct {
+	// TimeZone is the IANA time zone the calendar is shown in.
+	TimeZone string `json:"time_zone"`
+	// ExtraZones are up to three more zones shown in the day and week
+	// views and in the world clock.
+	ExtraZones []ZoneLabel `json:"extra_zones"`
+	// WeekStart is the first day of the week: 0 (Sunday), 1 or 6.
+	WeekStart int `json:"week_start"`
+	// DefaultDuration is the length of new events in minutes.
+	DefaultDuration int `json:"default_duration"`
+	// DefaultView is "day", "week", "month" or "schedule".
+	DefaultView string `json:"default_view"`
+	// AutoAddInvites says which invitations are added to the calendar when
+	// they arrive: "all", "known" (from contacts and local users) or
+	// "none" (only once answered).
+	AutoAddInvites string `json:"auto_add_invites"`
+}
+
+// ZoneLabel is an additional time zone with an optional label.
+type ZoneLabel struct {
+	Zone  string `json:"zone"`
+	Label string `json:"label"`
+}
+
+// Location returns the user's calendar time zone, UTC if unset.
+func (c CalendarSettings) Location() *time.Location {
+	if loc := ical.LoadZone(c.TimeZone); loc != nil {
+		return loc
+	}
+	return time.UTC
+}
+
+func (c *CalendarSettings) normalize() {
+	if c.TimeZone != "" && !ical.ValidZone(c.TimeZone) {
+		c.TimeZone = ""
+	}
+	zones := make([]ZoneLabel, 0, len(c.ExtraZones))
+	for _, z := range c.ExtraZones {
+		if len(zones) == 3 || !ical.ValidZone(z.Zone) || slices.ContainsFunc(zones, func(o ZoneLabel) bool { return o.Zone == z.Zone }) {
+			continue
+		}
+		label := strings.Join(strings.Fields(z.Label), " ")
+		zones = append(zones, ZoneLabel{Zone: z.Zone, Label: truncate(label, 40)})
+	}
+	c.ExtraZones = zones
+	if c.WeekStart != 1 && c.WeekStart != 6 {
+		c.WeekStart = 0
+	}
+	if c.DefaultDuration < 5 || c.DefaultDuration > 480 {
+		c.DefaultDuration = 30
+	}
+	if c.DefaultView != "day" && c.DefaultView != "month" && c.DefaultView != "schedule" {
+		c.DefaultView = "week"
+	}
+	if c.AutoAddInvites != "known" && c.AutoAddInvites != "none" {
+		c.AutoAddInvites = "all"
+	}
 }
 
 // Vacation is the out-of-office auto-reply configuration.
@@ -144,6 +207,7 @@ func DefaultSettings() Settings {
 		PageSize:         50,
 		ExternalImages:   "ask",
 		UndoSendSeconds:  5,
+		Calendar:         CalendarSettings{ExtraZones: []ZoneLabel{}, DefaultDuration: 30, DefaultView: "week", AutoAddInvites: "all"},
 	}
 }
 
@@ -189,6 +253,7 @@ func (s *Settings) Normalize() {
 	if len(s.Vacation.Body) > 10000 {
 		s.Vacation.Body = s.Vacation.Body[:10000]
 	}
+	s.Calendar.normalize()
 }
 
 func parseSettings(raw string) Settings {
@@ -594,6 +659,13 @@ func (s *Store) UpdateSettings(ctx context.Context, id int64, st Settings) (Sett
 // DeleteUser removes a user and all of their data.
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
+		// Users who share calendars with the user lose them or a sharee.
+		others, err := queryInt64s(ctx, tx, `SELECT s.user_id FROM calendar_shares s JOIN calendars c ON c.id = s.calendar_id
+			WHERE c.user_id = ? UNION SELECT c.user_id FROM calendar_shares s JOIN calendars c ON c.id = s.calendar_id
+			WHERE s.user_id = ?`, id, id)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE user_id = ?`, id); err != nil {
 			return err
 		}
@@ -605,6 +677,9 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 			return ErrNotFound
 		}
 		emit(Change{Kind: UserChanged, UserID: id})
+		for _, o := range others {
+			emit(Change{Kind: CalendarChanged, UserID: o})
+		}
 		return nil
 	})
 }

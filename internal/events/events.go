@@ -17,6 +17,8 @@ type Event struct {
 	Messages bool `json:"messages"`
 	// Added lists mailboxes that received new messages.
 	Added []int64 `json:"added,omitempty"`
+	// Calendar is set when calendars or events changed.
+	Calendar bool `json:"calendar,omitempty"`
 }
 
 // Hub distributes changes to subscribers by user.
@@ -89,6 +91,8 @@ func (s *Sub) add(c store.Change) {
 		}
 	case store.MessagesRemoved, store.FlagsChanged:
 		s.pending.Mailboxes, s.pending.Messages = true, true
+	case store.CalendarChanged:
+		s.pending.Calendar = true
 	default:
 		s.pending.Messages = true
 	}
