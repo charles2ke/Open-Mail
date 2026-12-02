@@ -144,7 +144,7 @@ func (p *Prop) line() string {
 }
 
 func quoteParam(v string) string {
-	v = strings.ReplaceAll(stripControl(v, true), `"`, "'")
+	v = strings.NewReplacer("^", "^^", `"`, "^'").Replace(stripControl(v, true))
 	if strings.ContainsAny(v, ";:,") {
 		return `"` + v + `"`
 	}

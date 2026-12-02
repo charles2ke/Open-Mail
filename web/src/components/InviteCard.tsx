@@ -139,7 +139,9 @@ export function InviteCard({ messageId, invite: inv, onChange }: { messageId: nu
       </dl>
       {inv.comment && <blockquote className="evd-quote">{inv.comment}</blockquote>}
       {inv.outdated && <p className="muted small">The organizer changed this event since; your calendar has the newer version.</p>}
-      {cancelled && inv.event_id > 0 && <p className="muted small">The event is cancelled in your calendar.</p>}
+      {cancelled && inv.event_id > 0 && (
+        <p className="muted small">This message says the event was cancelled; check your calendar for its current status.</p>
+      )}
       {(inv.can_respond || inv.can_add || inv.event_id > 0) && (
         <div className="invite-actions">
           {inv.can_respond && (

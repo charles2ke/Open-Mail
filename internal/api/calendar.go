@@ -1666,6 +1666,9 @@ func (a *API) inviteFor(ctx context.Context, u *store.User, raw []byte, p *email
 			case method == delivery.MethodReply:
 				if !stored.Invitation() && stored.Organizer != "" {
 					v.EventID, v.CalendarID = stored.ID, calID
+					if v.Start.IsZero() {
+						v.Start, v.End, v.AllDay, v.TimeZone = stored.Start, stored.End, stored.AllDay, stored.TimeZone
+					}
 				}
 			case method == delivery.MethodPublish || stored.Organizer == e.Organizer:
 				v.EventID, v.CalendarID = stored.ID, calID

@@ -46,11 +46,14 @@ func TestEncodeRoundTrip(t *testing.T) {
 		ExDates:     []time.Time{time.Date(2024, 3, 15, 9, 30, 0, 0, ny)},
 		Organizer:   &Attendee{Email: "alice@example.test", Name: "Alice, A."},
 		Attendees: []Attendee{
-			{Email: "bob@example.test", Name: "Bob", PartStat: Accepted, RSVP: true},
+			{Email: "bob@example.test", Name: `Team^nWest, "Ops"`, PartStat: Accepted, RSVP: true},
 			{Email: "carol@example.test", PartStat: NeedsAction, Role: "OPT-PARTICIPANT"},
 		},
 	}
 	data := (&Calendar{Method: "REQUEST", Events: []*Event{in}}).Encode()
+	if !strings.Contains(string(data), `CN="Team^^nWest, ^'Ops^'"`) {
+		t.Errorf("parameter is not RFC 6868 escaped: %s", data)
+	}
 	for _, line := range strings.Split(string(data), "\r\n") {
 		if len(line) > 75 || !utf8.ValidString(line) {
 			t.Fatalf("bad folded line %q", line)
@@ -79,8 +82,39 @@ func TestEncodeRoundTrip(t *testing.T) {
 	if out.Organizer == nil || out.Organizer.Email != "alice@example.test" || out.Organizer.Name != "Alice, A." {
 		t.Errorf("organizer: %+v", out.Organizer)
 	}
-	if len(out.Attendees) != 2 || out.Attendees[0].PartStat != Accepted || !out.Attendees[0].RSVP || out.Attendees[1].Role != "OPT-PARTICIPANT" {
+	if len(out.Attendees) != 2 || out.Attendees[0].Name != in.Attendees[0].Name ||
+		out.Attendees[0].PartStat != Accepted || !out.Attendees[0].RSVP || out.Attendees[1].Role != "OPT-PARTICIPANT" {
 		t.Errorf("attendees: %+v", out.Attendees)
+	}
+}
+
+func TestCalendarEncodeZoneRange(t *testing.T) {
+	ny := mustZone(t, "America/New_York")
+	old := &Event{UID: "old", Start: time.Date(2000, 1, 1, 9, 0, 0, 0, ny), End: time.Date(2000, 1, 1, 10, 0, 0, 0, ny), Zone: ny.String()}
+	future := &Event{UID: "future", Start: time.Date(2030, 3, 11, 9, 0, 0, 0, ny), End: time.Date(2030, 3, 11, 10, 0, 0, 0, ny), Zone: ny.String()}
+	data := string((&Calendar{Events: []*Event{old, future}}).Encode())
+	for _, want := range []string{"DTSTART:20000402T020000", "DTSTART:20300310T020000"} {
+		if !strings.Contains(data, want) {
+			t.Errorf("exported VTIMEZONE lacks %q", want)
+		}
+	}
+	if strings.Contains(data, "RRULE:FREQ=YEARLY") {
+		t.Error("finite events should use explicit transitions, not extrapolated rules")
+	}
+
+	finite := &Event{UID: "finite", Start: time.Date(2024, 12, 30, 9, 0, 0, 0, ny),
+		End: time.Date(2024, 12, 30, 10, 0, 0, 0, ny), Zone: ny.String(), RRule: "FREQ=DAILY;COUNT=5"}
+	data = string((&Calendar{Events: []*Event{finite}}).Encode())
+	if !strings.Contains(data, "DTSTART:20250309T020000") || strings.Contains(data, "RRULE:FREQ=YEARLY") {
+		t.Errorf("finite recurrence is not covered by explicit zone transitions:\n%s", data)
+	}
+
+	recurring := &Event{UID: "recurring", Start: time.Date(2024, 3, 1, 9, 0, 0, 0, ny),
+		End: time.Date(2024, 3, 1, 10, 0, 0, 0, ny), Zone: ny.String(), RRule: "FREQ=YEARLY"}
+	data = string((&Calendar{Events: []*Event{recurring}}).Encode())
+	if !strings.Contains(data, "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU") ||
+		!strings.Contains(data, "DTSTART:20250309T020000") {
+		t.Errorf("unbounded recurrence has no future zone rules:\n%s", data)
 	}
 }
 

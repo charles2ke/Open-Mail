@@ -375,24 +375,35 @@ func transitions(loc *time.Location, year int) []transition {
 }
 
 // VTimezone returns a VTIMEZONE component that describes the rules of an
-// IANA zone for times from year on, or nil if the zone is unknown.
+// IANA zone around year and for future recurring transitions, or nil if the
+// zone is unknown.
 func VTimezone(name string, year int) *Component {
+	return vtimezoneRange(name, year-1, year+1, true)
+}
+
+func vtimezoneRange(name string, firstYear, lastYear int, recurring bool) *Component {
 	loc := LoadZone(name)
 	if loc == nil {
 		return nil
 	}
+	if firstYear > lastYear {
+		firstYear, lastYear = lastYear, firstYear
+	}
+	if firstYear < 1 {
+		firstYear = 1
+	}
 	c := &Component{Name: "VTIMEZONE"}
 	c.Add("TZID", name)
-	// Onsets must precede the times they apply to, so the rules start in
-	// the previous year.
-	trans := transitions(loc, year-1)
-	yearly := len(trans) == 2
-	if !yearly {
-		trans = append(trans, transitions(loc, year)...)
-		trans = append(trans, transitions(loc, year+1)...)
+	var trans []transition
+	for y := firstYear; y <= lastYear; y++ {
+		trans = append(trans, transitions(loc, y)...)
 	}
-	if len(trans) == 0 {
-		abbr, off := time.Date(year, 1, 1, 0, 0, 0, 0, loc).Zone()
+	var future []transition
+	if recurring && lastYear < 9995 {
+		future = recurringTransitions(loc, lastYear+1)
+	}
+	if len(trans) == 0 && len(future) == 0 {
+		abbr, off := time.Date(firstYear, 1, 1, 0, 0, 0, 0, loc).Zone()
 		std := &Component{Name: "STANDARD"}
 		std.Add("DTSTART", "19700101T000000")
 		std.Add("TZOFFSETFROM", formatOffset(off))
@@ -402,26 +413,72 @@ func VTimezone(name string, year int) *Component {
 		return c
 	}
 	for _, tr := range trans {
-		kind := "STANDARD"
-		if tr.dst {
-			kind = "DAYLIGHT"
-		}
-		sub := &Component{Name: kind}
-		// DTSTART is the wall-clock time before the change.
-		local := tr.at.In(time.FixedZone("", tr.from))
-		sub.Add("DTSTART", local.Format("20060102T150405"))
-		sub.Add("TZOFFSETFROM", formatOffset(tr.from))
-		sub.Add("TZOFFSETTO", formatOffset(tr.to))
-		sub.AddText("TZNAME", tr.abbr)
-		if yearly {
-			_, m, d := local.Date()
-			n := (d-1)/7 + 1
-			if d+7 > daysIn(local.Year(), m) {
-				n = -1
-			}
-			sub.Add("RRULE", fmt.Sprintf("FREQ=YEARLY;BYMONTH=%d;BYDAY=%d%s", m, n, dayNames[local.Weekday()]))
-		}
-		c.Children = append(c.Children, sub)
+		c.Children = append(c.Children, transitionComponent(tr, false))
+	}
+	for _, tr := range future {
+		c.Children = append(c.Children, transitionComponent(tr, true))
 	}
 	return c
+}
+
+func recurringTransitions(loc *time.Location, firstYear int) []transition {
+	const years = 4
+	var sample [][]transition
+	for i := 0; i < years; i++ {
+		sample = append(sample, transitions(loc, firstYear+i))
+	}
+	if len(sample[0]) == 0 {
+		return nil
+	}
+	for _, year := range sample[1:] {
+		if len(year) != len(sample[0]) {
+			return nil
+		}
+		for i := range year {
+			if !sameAnnualTransition(sample[0][i], year[i]) {
+				return nil
+			}
+		}
+	}
+	return sample[0]
+}
+
+func sameAnnualTransition(a, b transition) bool {
+	localA := a.at.In(time.FixedZone("", a.from))
+	localB := b.at.In(time.FixedZone("", b.from))
+	_, monthA, dayA := localA.Date()
+	_, monthB, dayB := localB.Date()
+	weekA := (dayA-1)/7 + 1
+	weekB := (dayB-1)/7 + 1
+	if dayA+7 > daysIn(localA.Year(), monthA) {
+		weekA = -1
+	}
+	if dayB+7 > daysIn(localB.Year(), monthB) {
+		weekB = -1
+	}
+	return a.from == b.from && a.to == b.to && a.abbr == b.abbr && a.dst == b.dst &&
+		monthA == monthB && weekA == weekB && localA.Weekday() == localB.Weekday() &&
+		localA.Hour() == localB.Hour() && localA.Minute() == localB.Minute() && localA.Second() == localB.Second()
+}
+
+func transitionComponent(tr transition, recurring bool) *Component {
+	kind := "STANDARD"
+	if tr.dst {
+		kind = "DAYLIGHT"
+	}
+	sub := &Component{Name: kind}
+	local := tr.at.In(time.FixedZone("", tr.from))
+	sub.Add("DTSTART", local.Format("20060102T150405"))
+	sub.Add("TZOFFSETFROM", formatOffset(tr.from))
+	sub.Add("TZOFFSETTO", formatOffset(tr.to))
+	sub.AddText("TZNAME", tr.abbr)
+	if recurring {
+		_, m, d := local.Date()
+		n := (d-1)/7 + 1
+		if d+7 > daysIn(local.Year(), m) {
+			n = -1
+		}
+		sub.Add("RRULE", fmt.Sprintf("FREQ=YEARLY;BYMONTH=%d;BYDAY=%d%s", m, n, dayNames[local.Weekday()]))
+	}
+	return sub
 }

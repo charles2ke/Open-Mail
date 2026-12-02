@@ -433,6 +433,22 @@ func TestMeetingInvitations(t *testing.T) {
 			t.Errorf("Bob's reply card: %+v", iv)
 		}
 	}
+	reply := &ical.Event{UID: m.UID, Organizer: &ical.Attendee{Email: "alice@example.test"},
+		Attendees: []ical.Attendee{{Email: "bob@example.test", PartStat: ical.Accepted}}}
+	raw, err := (&email.Outgoing{From: email.Address{Address: "bob@example.test"},
+		To: []email.Address{{Address: "alice@example.test"}}, Subject: "Reply without start",
+		Text: "Reply", Calendar: (&ical.Calendar{Method: "REPLY", Events: []*ical.Event{reply}}).Encode(),
+		CalendarMethod: "REPLY"}).Build(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noStartReply, err := e.api.inviteFor(ctx, aliceU, raw, email.Parse(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noStartReply == nil || noStartReply.EventID != m.ID || !noStartReply.Start.Equal(start) {
+		t.Errorf("reply without DTSTART did not use stored meeting date: %+v", noStartReply)
+	}
 
 	// Moving the meeting asks the guests again.
 	alice.must("PUT", eventPath(m.ID, ""), map[string]any{"title": "Planning", "location": "Room 4", "start": start.Add(time.Hour),

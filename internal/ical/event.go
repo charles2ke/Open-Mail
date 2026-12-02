@@ -433,14 +433,50 @@ func (cal *Calendar) Encode() []byte {
 	if cal.TimeZone != "" {
 		root.AddText("X-WR-TIMEZONE", cal.TimeZone)
 	}
-	years := map[string]int{}
+	type zoneYears struct {
+		first, last int
+		recurring   bool
+	}
+	years := map[string]zoneYears{}
 	for _, e := range cal.Events {
 		if e.AllDay || e.Zone == "" || e.Zone == "UTC" || e.Start.IsZero() {
 			continue
 		}
-		if y, ok := years[e.Zone]; !ok || e.Start.Year() < y {
-			years[e.Zone] = e.Start.Year()
+		loc := LoadZone(e.Zone)
+		if loc == nil {
+			continue
 		}
+		first := e.Start.In(loc).Year() - 1
+		last := e.Start.In(loc).Year()
+		if !e.End.IsZero() {
+			if endYear := e.End.In(loc).Year(); endYear > last {
+				last = endYear
+			}
+		}
+		recurring := false
+		if e.RRule != "" {
+			if rule, err := ParseRRule(e.RRule); err == nil {
+				if final, finite := rule.LastStart(e.Start); finite {
+					if endYear := final.Add(e.End.Sub(e.Start)).In(loc).Year(); endYear > last {
+						last = endYear
+					}
+				} else {
+					recurring = true
+				}
+			}
+		}
+		y, ok := years[e.Zone]
+		if !ok || first < y.first {
+			y.first = first
+		}
+		if !ok || last > y.last {
+			y.last = last
+		}
+		y.recurring = y.recurring || recurring
+		if y.first < 1 {
+			y.first = 1
+		}
+		years[e.Zone] = y
 	}
 	zones := make([]string, 0, len(years))
 	for z := range years {
@@ -448,7 +484,8 @@ func (cal *Calendar) Encode() []byte {
 	}
 	slices.Sort(zones)
 	for _, z := range zones {
-		if vt := VTimezone(z, years[z]); vt != nil {
+		y := years[z]
+		if vt := vtimezoneRange(z, y.first, y.last, y.recurring); vt != nil {
 			root.Children = append(root.Children, vt)
 		}
 	}

@@ -235,8 +235,15 @@ export function textOn(color: string): string {
   const m = /^#([0-9a-f]{6})$/i.exec(color);
   if (!m) return "#fff";
   const n = parseInt(m[1], 16);
-  const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-  return lum > 0.68 ? "#1f1f1f" : "#fff";
+  const linear = (channel: number) => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  const lum = 0.2126 * linear((n >> 16) & 255) + 0.7152 * linear((n >> 8) & 255) + 0.0722 * linear(n & 255);
+  const darkLum = linear(31);
+  const darkContrast = (lum + 0.05) / (darkLum + 0.05);
+  const lightContrast = 1.05 / (lum + 0.05);
+  return darkContrast >= lightContrast ? "#1f1f1f" : "#fff";
 }
 
 /** A key that tells occurrences apart, even of recurring events and holidays. */
