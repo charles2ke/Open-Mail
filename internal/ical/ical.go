@@ -242,17 +242,27 @@ func unfold(data []byte) []string {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	raw := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(raw))
+	var line strings.Builder
+	hasLine := false
 	for _, l := range raw {
 		l = strings.TrimSuffix(l, "\r")
 		if len(l) > 0 && (l[0] == ' ' || l[0] == '\t') {
-			if len(out) > 0 {
-				out[len(out)-1] += l[1:]
+			if hasLine {
+				line.WriteString(l[1:])
 			}
 			continue
 		}
 		if l != "" {
-			out = append(out, l)
+			if hasLine {
+				out = append(out, line.String())
+				line.Reset()
+			}
+			line.WriteString(l)
+			hasLine = true
 		}
+	}
+	if hasLine {
+		out = append(out, line.String())
 	}
 	return out
 }

@@ -16,6 +16,21 @@ func mustZone(t *testing.T, name string) *time.Location {
 	return loc
 }
 
+func TestUnfoldManyContinuations(t *testing.T) {
+	const continuations = 10000
+	var data strings.Builder
+	data.WriteString("SUMMARY:")
+	for range continuations {
+		data.WriteString("\r\n x")
+	}
+
+	got := unfold([]byte(data.String()))
+	want := "SUMMARY:" + strings.Repeat("x", continuations)
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("unfolded line does not match expected value")
+	}
+}
+
 func TestEncodeRoundTrip(t *testing.T) {
 	ny := mustZone(t, "America/New_York")
 	in := &Event{
