@@ -433,11 +433,8 @@ func (cal *Calendar) Encode() []byte {
 	if cal.TimeZone != "" {
 		root.AddText("X-WR-TIMEZONE", cal.TimeZone)
 	}
-	type zoneYears struct {
-		first, last int
-		recurring   bool
-	}
-	years := map[string]zoneYears{}
+	type span struct{ from, to int }
+	spans := map[string]span{}
 	for _, e := range cal.Events {
 		if e.AllDay || e.Zone == "" || e.Zone == "UTC" || e.Start.IsZero() {
 			continue
@@ -446,46 +443,29 @@ func (cal *Calendar) Encode() []byte {
 		if loc == nil {
 			continue
 		}
-		first := e.Start.In(loc).Year() - 1
-		last := e.Start.In(loc).Year()
-		if !e.End.IsZero() {
-			if endYear := e.End.In(loc).Year(); endYear > last {
-				last = endYear
-			}
-		}
-		recurring := false
+		start := e.Start.In(loc)
+		s := span{start.Year(), max(start.Year(), e.End.In(loc).Year())}
 		if e.RRule != "" {
-			if rule, err := ParseRRule(e.RRule); err == nil {
-				if final, finite := rule.LastStart(e.Start); finite {
-					if endYear := final.Add(e.End.Sub(e.Start)).In(loc).Year(); endYear > last {
-						last = endYear
-					}
+			if r, err := ParseRRule(e.RRule); err == nil {
+				if last, ok := r.LastStart(start); ok {
+					s.to = max(s.to, last.Year())
 				} else {
-					recurring = true
+					s.to = max(s.to, settledYear)
 				}
 			}
 		}
-		y, ok := years[e.Zone]
-		if !ok || first < y.first {
-			y.first = first
+		if old, ok := spans[e.Zone]; ok {
+			s.from, s.to = min(s.from, old.from), max(s.to, old.to)
 		}
-		if !ok || last > y.last {
-			y.last = last
-		}
-		y.recurring = y.recurring || recurring
-		if y.first < 1 {
-			y.first = 1
-		}
-		years[e.Zone] = y
+		spans[e.Zone] = s
 	}
-	zones := make([]string, 0, len(years))
-	for z := range years {
+	zones := make([]string, 0, len(spans))
+	for z := range spans {
 		zones = append(zones, z)
 	}
 	slices.Sort(zones)
 	for _, z := range zones {
-		y := years[z]
-		if vt := vtimezoneRange(z, y.first, y.last, y.recurring); vt != nil {
+		if vt := VTimezone(z, spans[z].from, spans[z].to); vt != nil {
 			root.Children = append(root.Children, vt)
 		}
 	}

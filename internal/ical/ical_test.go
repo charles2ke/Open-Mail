@@ -1,6 +1,7 @@
 package ical
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,36 +86,6 @@ func TestEncodeRoundTrip(t *testing.T) {
 	if len(out.Attendees) != 2 || out.Attendees[0].Name != in.Attendees[0].Name ||
 		out.Attendees[0].PartStat != Accepted || !out.Attendees[0].RSVP || out.Attendees[1].Role != "OPT-PARTICIPANT" {
 		t.Errorf("attendees: %+v", out.Attendees)
-	}
-}
-
-func TestCalendarEncodeZoneRange(t *testing.T) {
-	ny := mustZone(t, "America/New_York")
-	old := &Event{UID: "old", Start: time.Date(2000, 1, 1, 9, 0, 0, 0, ny), End: time.Date(2000, 1, 1, 10, 0, 0, 0, ny), Zone: ny.String()}
-	future := &Event{UID: "future", Start: time.Date(2030, 3, 11, 9, 0, 0, 0, ny), End: time.Date(2030, 3, 11, 10, 0, 0, 0, ny), Zone: ny.String()}
-	data := string((&Calendar{Events: []*Event{old, future}}).Encode())
-	for _, want := range []string{"DTSTART:20000402T020000", "DTSTART:20300310T020000"} {
-		if !strings.Contains(data, want) {
-			t.Errorf("exported VTIMEZONE lacks %q", want)
-		}
-	}
-	if strings.Contains(data, "RRULE:FREQ=YEARLY") {
-		t.Error("finite events should use explicit transitions, not extrapolated rules")
-	}
-
-	finite := &Event{UID: "finite", Start: time.Date(2024, 12, 30, 9, 0, 0, 0, ny),
-		End: time.Date(2024, 12, 30, 10, 0, 0, 0, ny), Zone: ny.String(), RRule: "FREQ=DAILY;COUNT=5"}
-	data = string((&Calendar{Events: []*Event{finite}}).Encode())
-	if !strings.Contains(data, "DTSTART:20250309T020000") || strings.Contains(data, "RRULE:FREQ=YEARLY") {
-		t.Errorf("finite recurrence is not covered by explicit zone transitions:\n%s", data)
-	}
-
-	recurring := &Event{UID: "recurring", Start: time.Date(2024, 3, 1, 9, 0, 0, 0, ny),
-		End: time.Date(2024, 3, 1, 10, 0, 0, 0, ny), Zone: ny.String(), RRule: "FREQ=YEARLY"}
-	data = string((&Calendar{Events: []*Event{recurring}}).Encode())
-	if !strings.Contains(data, "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU") ||
-		!strings.Contains(data, "DTSTART:20250309T020000") {
-		t.Errorf("unbounded recurrence has no future zone rules:\n%s", data)
 	}
 }
 
@@ -302,16 +273,191 @@ func TestZones(t *testing.T) {
 	if !ValidZone("Asia/Tokyo") || ValidZone("Tokyo Standard Time") || ValidZone("Local") {
 		t.Error("ValidZone")
 	}
-	vt := string(VTimezone("America/New_York", 2024).Encode())
+	vt := string(VTimezone("America/New_York", 2024, 2024).Encode())
 	for _, want := range []string{"TZID:America/New_York", "BEGIN:DAYLIGHT", "TZOFFSETTO:-0400",
 		"RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU", "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU", "DTSTART:20231105T020000"} {
 		if !strings.Contains(vt, want) {
 			t.Errorf("VTIMEZONE lacks %q:\n%s", want, vt)
 		}
 	}
-	if vt := string(VTimezone("Africa/Nairobi", 2024).Encode()); !strings.Contains(vt, "TZOFFSETTO:+0300") || strings.Contains(vt, "DAYLIGHT") {
+	if vt := string(VTimezone("Africa/Nairobi", 2024, 2024).Encode()); !strings.Contains(vt, "TZOFFSETTO:+0300") || strings.Contains(vt, "DAYLIGHT") {
 		t.Errorf("Nairobi:\n%s", vt)
 	}
+}
+
+// checkVTimezone reads the observances of vt as a client does and checks
+// that they give the offsets of loc from start until until, just before
+// and at every change of either.
+func checkVTimezone(t *testing.T, vt *Component, loc *time.Location, start, until time.Time) {
+	t.Helper()
+	var described []transition
+	for _, obs := range vt.Children {
+		from, ok1 := parseOffset(obs.Get("TZOFFSETFROM").Value)
+		to, ok2 := parseOffset(obs.Get("TZOFFSETTO").Value)
+		if !ok1 || !ok2 {
+			t.Fatalf("bad offsets in\n%s", obs.Encode())
+		}
+		local := time.FixedZone("", from)
+		onset := func(v string) time.Time {
+			on, err := time.ParseInLocation(localTime, v, local)
+			if err != nil {
+				t.Fatalf("bad onset %q", v)
+			}
+			return on
+		}
+		first := onset(obs.Get("DTSTART").Value)
+		onsets := []time.Time{first}
+		if p := obs.Get("RRULE"); p != nil {
+			r, err := ParseRRule(p.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			onsets = r.Expand(first, first, until, 1<<20)
+		}
+		for _, p := range obs.GetAll("RDATE") {
+			for _, v := range strings.Split(p.Value, ",") {
+				onsets = append(onsets, onset(v))
+			}
+		}
+		for _, on := range onsets {
+			described = append(described, transition{at: on.UTC(), to: to})
+		}
+	}
+	slices.SortFunc(described, func(a, b transition) int { return a.at.Compare(b.at) })
+	points := []time.Time{start}
+	for _, tr := range described {
+		points = append(points, tr.at.Add(-time.Second), tr.at)
+	}
+	offset := func(at time.Time) int {
+		_, off := at.In(loc).Zone()
+		return off
+	}
+	// The zone's own changes, found by the day rather than by ZoneBounds.
+	for day := start; day.Before(until); day = day.Add(24 * time.Hour) {
+		if next := day.Add(24 * time.Hour); offset(day) != offset(next) {
+			at := changeIn(day.In(loc), next.In(loc))
+			points = append(points, at.Add(-time.Second), at)
+		}
+	}
+	for _, at := range points {
+		if at.Before(start) || !at.Before(until) {
+			continue
+		}
+		n, _ := slices.BinarySearchFunc(described, at, func(tr transition, at time.Time) int {
+			if tr.at.After(at) {
+				return 1
+			}
+			return -1
+		})
+		if want := offset(at); n == 0 || described[n-1].to != want {
+			t.Fatalf("%s at %s: the VTIMEZONE gives %d changes, the zone offset %d:\n%s",
+				loc, at.UTC(), n, want, vt.Encode())
+		}
+	}
+}
+
+func TestVTimezoneHistory(t *testing.T) {
+	until := time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		zone     string
+		from, to int
+	}{
+		{"America/New_York", 2000, 2030}, // the US changed its rules in 2007
+		{"America/New_York", 2024, 2024},
+		{"Europe/London", 1960, 2024},
+		{"Europe/Dublin", 2000, 2000}, // winter time is daylight time
+		{"Europe/Moscow", 2000, 2024},
+		{"Asia/Jerusalem", 2000, 2024},
+		{"America/Santiago", 2010, 2024},
+		{"Australia/Sydney", 2024, 2024},
+		{"Pacific/Apia", 2010, 2024}, // skipped a day in 2011
+		{"Asia/Tokyo", 1948, 1951},
+		{"Africa/Nairobi", 1900, 2024},
+		{"Africa/Casablanca", 2015, 2030},
+		{"Asia/Gaza", 2015, settledYear}, // changes around Ramadan
+	} {
+		loc := LoadZone(c.zone)
+		vt := VTimezone(c.zone, c.from, c.to)
+		checkVTimezone(t, vt, loc, time.Date(c.from, 1, 1, 0, 0, 0, 0, loc), until)
+		// ical.js reads one date per RDATE, and only RDATEs when there
+		// are any.
+		for _, obs := range vt.Children {
+			rdates := obs.GetAll("RDATE")
+			if len(rdates) > 0 && rdates[0].Value != obs.Get("DTSTART").Value {
+				t.Errorf("%s: RDATEs lack DTSTART:\n%s", c.zone, obs.Encode())
+			}
+			for _, p := range rdates {
+				if strings.Contains(p.Value, ",") {
+					t.Errorf("%s: RDATE with several dates:\n%s", c.zone, obs.Encode())
+				}
+			}
+		}
+	}
+	// Rules that held until the end are given for good, earlier ones end.
+	vt := string(VTimezone("America/New_York", 2000, 2030).Encode())
+	for _, want := range []string{
+		"DTSTART:19991031T020000\r\n", "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20061029T060000Z\r\n",
+		"DTSTART:20000402T020000\r\n", "RRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=1SU;UNTIL=20060402T070000Z\r\n",
+		"DTSTART:20070311T020000\r\n", "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n",
+		"DTSTART:20071104T020000\r\n", "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n",
+	} {
+		if !strings.Contains(vt, want) {
+			t.Errorf("VTIMEZONE lacks %q:\n%s", want, vt)
+		}
+	}
+	if n := strings.Count(vt, "BEGIN:STANDARD") + strings.Count(vt, "BEGIN:DAYLIGHT"); n != 4 {
+		t.Errorf("%d observances:\n%s", n, vt)
+	}
+	if vt := string(VTimezone("Asia/Jerusalem", 2024, 2024).Encode()); !strings.Contains(vt, "BYMONTH=3;BYDAY=FR;BYMONTHDAY=23,24,25,26,27,28,29\r\n") {
+		t.Errorf("Jerusalem:\n%s", vt)
+	}
+}
+
+// Calendars describe each zone for all their events, recurring ones to
+// their end.
+func TestEncodeZoneSpans(t *testing.T) {
+	ny, gaza := mustZone(t, "America/New_York"), mustZone(t, "Asia/Gaza")
+	event := func(start time.Time, zone, rrule string) *Event {
+		return &Event{UID: start.String(), Start: start, End: start.Add(time.Hour), Zone: zone, RRule: rrule}
+	}
+	type span struct{ from, until time.Time }
+	check := func(events []*Event, spans map[string]span) {
+		t.Helper()
+		root, err := Parse((&Calendar{Events: events}).Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		zones := 0
+		for _, c := range root.Children {
+			if c.Name != "VTIMEZONE" {
+				continue
+			}
+			zones++
+			tzid := c.Get("TZID").Value
+			if s, ok := spans[tzid]; ok {
+				checkVTimezone(t, c, s.from.Location(), s.from, s.until)
+			} else {
+				t.Errorf("VTIMEZONE for %s", tzid)
+			}
+		}
+		if zones != len(spans) {
+			t.Errorf("%d VTIMEZONEs, want %d", zones, len(spans))
+		}
+	}
+	check([]*Event{
+		event(time.Date(2030, 3, 20, 9, 0, 0, 0, ny), "America/New_York", ""),
+		// In UTC, but on New Year's Eve 1999 in New York.
+		event(time.Date(2000, 1, 1, 3, 0, 0, 0, time.UTC), "America/New_York", ""),
+		// Endless, in a zone whose changes around Ramadan are listed for
+		// decades ahead.
+		event(time.Date(2020, 5, 1, 9, 0, 0, 0, gaza), "Asia/Gaza", "FREQ=WEEKLY"),
+	}, map[string]span{
+		"America/New_York": {time.Date(1999, 1, 1, 0, 0, 0, 0, ny), time.Date(2031, 1, 1, 0, 0, 0, 0, ny)},
+		"Asia/Gaza":        {time.Date(2020, 1, 1, 0, 0, 0, 0, gaza), time.Date(2300, 1, 1, 0, 0, 0, 0, gaza)},
+	})
+	// A series that ends long after it starts, through several rule changes.
+	check([]*Event{event(time.Date(1950, 6, 1, 9, 0, 0, 0, ny), "America/New_York", "FREQ=YEARLY;COUNT=81")},
+		map[string]span{"America/New_York": {time.Date(1950, 1, 1, 0, 0, 0, 0, ny), time.Date(2031, 1, 1, 0, 0, 0, 0, ny)}})
 }
 
 func TestParseLimits(t *testing.T) {

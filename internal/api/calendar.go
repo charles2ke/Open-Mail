@@ -1578,6 +1578,10 @@ type inviteView struct {
 	EventID    int64  `json:"event_id"`
 	CalendarID int64  `json:"calendar_id"`
 	MyStatus   string `json:"my_status,omitempty"`
+	// EventCancelled reports that the calendar has the event cancelled, or
+	// the instance deleted from its series. Cancellations that are not
+	// applied, such as unverified or outdated ones, leave it unset.
+	EventCancelled bool `json:"event_cancelled"`
 	// Outdated is set if the calendar has a newer version of the event.
 	Outdated   bool `json:"outdated"`
 	CanRespond bool `json:"can_respond"`
@@ -1630,12 +1634,6 @@ func (a *API) inviteFor(ctx context.Context, u *store.User, raw []byte, p *email
 	v := &inviteView{Method: method, UID: ev.UID, Title: ev.Summary, Start: ev.Start, End: ev.End, AllDay: ev.AllDay,
 		TimeZone: ev.Zone, Location: ev.Location, Organizer: e.Organizer, OrganizerName: e.OrganizerName,
 		Guests: nonNil(e.Guests), Cancelled: method == delivery.MethodCancel || ev.Status == "CANCELLED", Comment: ev.Comment}
-	if !ev.Start.IsZero() {
-		v.When = delivery.FormatWhen(ev)
-		if ev.RRule != "" {
-			v.Repeat = delivery.DescribeRule(ev.RRule, ev.Start)
-		}
-	}
 	if method == delivery.MethodReply && len(ev.Attendees) > 0 {
 		v.ReplyFrom = email.NormalizeAddress(ev.Attendees[0].Email)
 		v.ReplyStatus = strings.ToLower(ev.Attendees[0].PartStat)
@@ -1649,6 +1647,7 @@ func (a *API) inviteFor(ctx context.Context, u *store.User, raw []byte, p *email
 	if err != nil {
 		return nil, err
 	}
+	var occ *store.CalendarEvent
 	if calID != 0 {
 		rows, err := a.st.EventSeries(ctx, calID, ev.UID)
 		if err != nil {
@@ -1666,12 +1665,11 @@ func (a *API) inviteFor(ctx context.Context, u *store.User, raw []byte, p *email
 			case method == delivery.MethodReply:
 				if !stored.Invitation() && stored.Organizer != "" {
 					v.EventID, v.CalendarID = stored.ID, calID
-					if v.Start.IsZero() {
-						v.Start, v.End, v.AllDay, v.TimeZone = stored.Start, stored.End, stored.AllDay, stored.TimeZone
-					}
+					occ, v.EventCancelled = storedOccurrence(stored, e.RecurrenceID)
 				}
 			case method == delivery.MethodPublish || stored.Organizer == e.Organizer:
 				v.EventID, v.CalendarID = stored.ID, calID
+				occ, v.EventCancelled = storedOccurrence(stored, e.RecurrenceID)
 				if stored.Invitation() {
 					v.MyStatus = stored.MyStatus()
 				}
@@ -1680,9 +1678,41 @@ func (a *API) inviteFor(ctx context.Context, u *store.User, raw []byte, p *email
 			}
 		}
 	}
+	// Replies and cancellations may leave out when the event takes place;
+	// the calendar has it then.
+	timing := ev
+	if ev.Start.IsZero() && occ != nil {
+		timing = delivery.ToICal(occ)
+		v.Start, v.End, v.AllDay, v.TimeZone = timing.Start, timing.End, timing.AllDay, timing.Zone
+	}
+	if !timing.Start.IsZero() {
+		v.When = delivery.FormatWhen(timing)
+		if timing.RRule != "" {
+			v.Repeat = delivery.DescribeRule(timing.RRule, timing.Start)
+		}
+	}
 	v.CanRespond = method == delivery.MethodRequest && !isOrganizer && !v.Cancelled && !v.Outdated && v.Organizer != ""
 	v.CanAdd = (method == delivery.MethodRequest || method == delivery.MethodPublish) && v.EventID == 0 && !isOrganizer
 	return v, nil
+}
+
+// storedOccurrence returns the occurrence of the stored event row that a
+// message about the instance originally starting at rid (zero for the
+// event itself) is about, and whether the calendar has it cancelled:
+// cancelled, or deleted from the row's series.
+func storedOccurrence(row *store.CalendarEvent, rid time.Time) (*store.CalendarEvent, bool) {
+	if rid.IsZero() || row.RecurrenceID.Equal(rid) {
+		return row, row.Status == store.EventCancelled
+	}
+	if row.AllDay {
+		y, m, d := rid.Date()
+		rid = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	}
+	occ := *row
+	occ.RecurrenceID, occ.RRule, occ.ExDates = rid, "", nil
+	occ.Start, occ.End = rid, rid.Add(row.End.Sub(row.Start))
+	series := row.RecurrenceID.IsZero() && row.RRule != ""
+	return &occ, series && (row.Status == store.EventCancelled || slices.ContainsFunc(row.ExDates, rid.Equal))
 }
 
 // addPublished adds a published event, with its changed instances, to the

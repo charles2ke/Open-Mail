@@ -3,6 +3,7 @@ package ical
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -339,146 +340,250 @@ func guessZone(vt *Component) *time.Location {
 	return time.FixedZone("", std)
 }
 
+// zoneYears is how many years past the last event a VTIMEZONE describes
+// the changes of offset of its zone.
+const zoneYears = 60
+
+// settledYear is a year by which the time zone data of every zone has
+// settled into yearly rules. Before it, changes that follow no yearly
+// rule, such as Palestine's around Ramadan, may be listed one by one.
+const settledYear = 2200
+
+// weekdayCycle is how many years it takes the weekday of a date to cycle
+// through every position. Rules that held that long at the end of a
+// VTIMEZONE are taken to hold for good.
+const weekdayCycle = 28
+
+const localTime = "20060102T150405"
+
 type transition struct {
-	at       time.Time
+	at       time.Time // in UTC
 	from, to int
 	abbr     string
 	dst      bool
 }
 
-// transitions returns the UTC offset changes of loc during year.
-func transitions(loc *time.Location, year int) []transition {
-	var out []transition
-	t := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
-	end := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
-	_, prev := t.In(loc).Zone()
-	for t.Before(end) {
-		next := t.Add(24 * time.Hour)
-		if _, off := next.In(loc).Zone(); off != prev {
-			lo, hi := t, next
-			for hi.Sub(lo) > time.Second {
-				mid := lo.Add(hi.Sub(lo) / 2).Truncate(time.Second)
-				if _, o := mid.In(loc).Zone(); o == prev {
-					lo = mid
-				} else {
-					hi = mid
-				}
-			}
-			local := hi.In(loc)
-			abbr, _ := local.Zone()
-			out = append(out, transition{at: hi, from: prev, to: off, abbr: abbr, dst: local.IsDST()})
-			prev = off
+// onset returns the wall-clock time of the change, before it, as
+// VTIMEZONE observances state it.
+func (tr transition) onset() time.Time {
+	return tr.at.In(time.FixedZone("", tr.from))
+}
+
+// transitions returns the UTC offset changes of loc before until, from the
+// one that set the offset in effect at from. Changes of the abbreviation
+// alone are left out.
+func transitions(loc *time.Location, from, until time.Time) []transition {
+	t := from.In(loc)
+	_, off := t.Zone()
+	for {
+		start, _ := t.ZoneBounds()
+		if start.IsZero() {
+			break
 		}
-		t = next
+		t = start.Add(-time.Second)
+		if _, o := t.Zone(); o != off {
+			break
+		}
+	}
+	var out []transition
+	for {
+		_, prev := t.Zone()
+		_, end := t.ZoneBounds()
+		if !end.IsZero() && !end.After(t) {
+			// For times that follow a zone's TZ rule, Go gives the bounds
+			// of years and stalls at the last day of leap years.
+			end = t.Add(24 * time.Hour)
+			if _, off := end.Zone(); off != prev {
+				end = changeIn(t, end)
+			}
+		}
+		if end.IsZero() || !end.Before(until) {
+			return out
+		}
+		if abbr, off := end.Zone(); off != prev {
+			out = append(out, transition{at: end.UTC(), from: prev, to: off, abbr: abbr, dst: end.IsDST()})
+		}
+		t = end
+	}
+}
+
+// changeIn returns when the offset changes in (lo, hi], given that it
+// differs at hi from that at lo.
+func changeIn(lo, hi time.Time) time.Time {
+	_, off := lo.Zone()
+	for hi.Sub(lo) > time.Second {
+		mid := lo.Add((hi.Sub(lo) / 2).Truncate(time.Second))
+		if _, o := mid.Zone(); o == off {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return hi
+}
+
+// observance is a STANDARD or DAYLIGHT sub-component: a change of offset
+// in each of a run of years, by a yearly rule, or changes on given dates.
+type observance struct {
+	trans  []transition
+	onsets []time.Time
+	rule   string // the BYxxx parts of a yearly RRULE, if any
+}
+
+type observanceKey struct {
+	from, to int
+	abbr     string
+	dst      bool
+	month    time.Month
+	clock    int
+}
+
+// yearlyRule returns the BYxxx parts of a yearly RRULE that gives onsets,
+// which are in consecutive years and the same month, or "" if none does.
+func yearlyRule(onsets []time.Time) string {
+	first := onsets[0]
+	wd, n := first.Weekday(), (first.Day()-1)/7
+	sameWd, sameN, last, sameDay := true, first.Day() <= 28, true, true
+	lo, hi := first.Day(), first.Day()
+	for _, t := range onsets {
+		d := t.Day()
+		sameWd = sameWd && t.Weekday() == wd
+		sameN = sameN && (d-1)/7 == n
+		last = last && d+7 > daysIn(t.Year(), t.Month())
+		sameDay = sameDay && d == first.Day()
+		lo, hi = min(lo, d), max(hi, d)
+	}
+	switch {
+	case sameWd && sameN:
+		return fmt.Sprintf("BYDAY=%d%s", n+1, dayNames[wd])
+	case sameWd && last:
+		return "BYDAY=-1" + dayNames[wd]
+	case sameDay:
+		return "BYMONTHDAY=" + strconv.Itoa(first.Day())
+	case sameWd && hi-lo < 7:
+		// A rule such as "the first Sunday on or after the 2nd".
+		days := make([]string, 0, 7)
+		for d := lo; d < lo+7 && d <= 31; d++ {
+			days = append(days, strconv.Itoa(d))
+		}
+		return "BYDAY=" + dayNames[wd] + ";BYMONTHDAY=" + strings.Join(days, ",")
+	}
+	return ""
+}
+
+// observances groups changes of offset into yearly rules where they
+// follow one, keeping the rule changes of the zone's history. Changes
+// that follow no rule share a component per offset and name.
+func observances(trans []transition) []*observance {
+	var all []*observance
+	runs := map[observanceKey]*observance{}
+	for _, tr := range trans {
+		on := tr.onset()
+		h, m, s := on.Clock()
+		k := observanceKey{tr.from, tr.to, tr.abbr, tr.dst, on.Month(), h*3600 + m*60 + s}
+		if o := runs[k]; o != nil && o.onsets[len(o.onsets)-1].Year()+1 == on.Year() {
+			if rule := yearlyRule(append(o.onsets, on)); rule != "" {
+				o.trans, o.onsets, o.rule = append(o.trans, tr), append(o.onsets, on), rule
+				continue
+			}
+		}
+		o := &observance{trans: []transition{tr}, onsets: []time.Time{on}}
+		runs[k] = o
+		all = append(all, o)
+	}
+	var out []*observance
+	dates := map[observanceKey]*observance{}
+	for _, o := range all {
+		if len(o.trans) > 1 {
+			out = append(out, o)
+			continue
+		}
+		tr := o.trans[0]
+		k := observanceKey{from: tr.from, to: tr.to, abbr: tr.abbr, dst: tr.dst}
+		if d := dates[k]; d != nil {
+			d.trans, d.onsets = append(d.trans, tr), append(d.onsets, o.onsets[0])
+			continue
+		}
+		dates[k] = o
+		out = append(out, o)
 	}
 	return out
 }
 
-// VTimezone returns a VTIMEZONE component that describes the rules of an
-// IANA zone around year and for future recurring transitions, or nil if the
-// zone is unknown.
-func VTimezone(name string, year int) *Component {
-	return vtimezoneRange(name, year-1, year+1, true)
+func (o *observance) component(forever bool) *Component {
+	tr := o.trans[0]
+	sub := &Component{Name: "STANDARD"}
+	if tr.dst {
+		sub.Name = "DAYLIGHT"
+	}
+	sub.Add("DTSTART", o.onsets[0].Format(localTime))
+	sub.Add("TZOFFSETFROM", formatOffset(tr.from))
+	sub.Add("TZOFFSETTO", formatOffset(tr.to))
+	sub.AddText("TZNAME", tr.abbr)
+	switch {
+	case o.rule != "":
+		rule := fmt.Sprintf("FREQ=YEARLY;BYMONTH=%d;%s", o.onsets[0].Month(), o.rule)
+		if !forever {
+			rule += ";UNTIL=" + o.trans[len(o.trans)-1].at.Format(localTime) + "Z"
+		}
+		sub.Add("RRULE", rule)
+	case len(o.onsets) > 1:
+		// One date per property, the first too: some clients (ical.js)
+		// read only the first date of each RDATE, and ignore DTSTART in
+		// observances with RDATEs.
+		for _, on := range o.onsets {
+			sub.Add("RDATE", on.Format(localTime))
+		}
+	}
+	return sub
 }
 
-func vtimezoneRange(name string, firstYear, lastYear int, recurring bool) *Component {
+// VTimezone returns a VTIMEZONE component that describes an IANA zone for
+// times from the start of year from, or nil if the zone is unknown. It
+// lists the changes of offset until zoneYears after year to, by the
+// zone's rules of each period, so that clients that use it rather than
+// their own time zone data place events of any year correctly. The rules
+// in effect at the end repeat forever if they held for a weekday cycle.
+func VTimezone(name string, from, to int) *Component {
 	loc := LoadZone(name)
 	if loc == nil {
 		return nil
 	}
-	if firstYear > lastYear {
-		firstYear, lastYear = lastYear, firstYear
-	}
-	if firstYear < 1 {
-		firstYear = 1
-	}
 	c := &Component{Name: "VTIMEZONE"}
 	c.Add("TZID", name)
-	var trans []transition
-	for y := firstYear; y <= lastYear; y++ {
-		trans = append(trans, transitions(loc, y)...)
+	start := time.Date(from, 1, 1, 0, 0, 0, 0, loc)
+	// The rules of settledYear hold for good, so later years need no
+	// listing; and iCalendar years have four digits.
+	end := min(max(from, min(to, settledYear))+zoneYears, 9999)
+	trans := transitions(loc, start, time.Date(end+1, 1, 1, 0, 0, 0, 0, time.UTC))
+	if len(trans) == 0 || trans[0].at.After(start) {
+		// The offset at start has held since the zone's data begins.
+		abbr, off := start.Zone()
+		base := &Component{Name: "STANDARD"}
+		if start.IsDST() {
+			base.Name = "DAYLIGHT"
+		}
+		base.Add("DTSTART", start.Format(localTime))
+		base.Add("TZOFFSETFROM", formatOffset(off))
+		base.Add("TZOFFSETTO", formatOffset(off))
+		base.AddText("TZNAME", abbr)
+		c.Children = append(c.Children, base)
 	}
-	var future []transition
-	if recurring && lastYear < 9995 {
-		future = recurringTransitions(loc, lastYear+1)
+	obs := observances(trans)
+	cycle := time.Date(end-weekdayCycle+1, 1, 1, 0, 0, 0, 0, time.UTC)
+	forever := false
+	for _, o := range obs {
+		if o.trans[len(o.trans)-1].at.Before(cycle) {
+			continue
+		}
+		if o.rule == "" || !o.trans[0].at.Before(cycle) || o.trans[len(o.trans)-1].at.Year() != end {
+			forever = false
+			break
+		}
+		forever = true
 	}
-	if len(trans) == 0 && len(future) == 0 {
-		abbr, off := time.Date(firstYear, 1, 1, 0, 0, 0, 0, loc).Zone()
-		std := &Component{Name: "STANDARD"}
-		std.Add("DTSTART", "19700101T000000")
-		std.Add("TZOFFSETFROM", formatOffset(off))
-		std.Add("TZOFFSETTO", formatOffset(off))
-		std.AddText("TZNAME", abbr)
-		c.Children = append(c.Children, std)
-		return c
-	}
-	for _, tr := range trans {
-		c.Children = append(c.Children, transitionComponent(tr, false))
-	}
-	for _, tr := range future {
-		c.Children = append(c.Children, transitionComponent(tr, true))
+	for _, o := range obs {
+		c.Children = append(c.Children, o.component(forever && o.rule != "" && !o.trans[len(o.trans)-1].at.Before(cycle)))
 	}
 	return c
-}
-
-func recurringTransitions(loc *time.Location, firstYear int) []transition {
-	const years = 4
-	var sample [][]transition
-	for i := 0; i < years; i++ {
-		sample = append(sample, transitions(loc, firstYear+i))
-	}
-	if len(sample[0]) == 0 {
-		return nil
-	}
-	for _, year := range sample[1:] {
-		if len(year) != len(sample[0]) {
-			return nil
-		}
-		for i := range year {
-			if !sameAnnualTransition(sample[0][i], year[i]) {
-				return nil
-			}
-		}
-	}
-	return sample[0]
-}
-
-func sameAnnualTransition(a, b transition) bool {
-	localA := a.at.In(time.FixedZone("", a.from))
-	localB := b.at.In(time.FixedZone("", b.from))
-	_, monthA, dayA := localA.Date()
-	_, monthB, dayB := localB.Date()
-	weekA := (dayA-1)/7 + 1
-	weekB := (dayB-1)/7 + 1
-	if dayA+7 > daysIn(localA.Year(), monthA) {
-		weekA = -1
-	}
-	if dayB+7 > daysIn(localB.Year(), monthB) {
-		weekB = -1
-	}
-	return a.from == b.from && a.to == b.to && a.abbr == b.abbr && a.dst == b.dst &&
-		monthA == monthB && weekA == weekB && localA.Weekday() == localB.Weekday() &&
-		localA.Hour() == localB.Hour() && localA.Minute() == localB.Minute() && localA.Second() == localB.Second()
-}
-
-func transitionComponent(tr transition, recurring bool) *Component {
-	kind := "STANDARD"
-	if tr.dst {
-		kind = "DAYLIGHT"
-	}
-	sub := &Component{Name: kind}
-	local := tr.at.In(time.FixedZone("", tr.from))
-	sub.Add("DTSTART", local.Format("20060102T150405"))
-	sub.Add("TZOFFSETFROM", formatOffset(tr.from))
-	sub.Add("TZOFFSETTO", formatOffset(tr.to))
-	sub.AddText("TZNAME", tr.abbr)
-	if recurring {
-		_, m, d := local.Date()
-		n := (d-1)/7 + 1
-		if d+7 > daysIn(local.Year(), m) {
-			n = -1
-		}
-		sub.Add("RRULE", fmt.Sprintf("FREQ=YEARLY;BYMONTH=%d;BYDAY=%d%s", m, n, dayNames[local.Weekday()]))
-	}
-	return sub
 }

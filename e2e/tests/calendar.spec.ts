@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { apiSession, createUser, signIn, snap, type Account } from "../helpers";
+import { apiSession, createUser, sendMail, signIn, snap, type Account } from "../helpers";
 
 // The browser runs in New York, like the times of the events below.
 test.use({ timezoneId: "America/New_York" });
@@ -196,6 +196,50 @@ test("shows the organizer how guests answered", async ({ page }, testInfo) => {
   await snap(page, testInfo, "29-calendar-event-details");
 });
 
+test("keeps an event when a stale cancellation arrives", async ({ page }, testInfo) => {
+  // Another server invites Sam, then the cancellation of an earlier version
+  // arrives late. The calendar keeps the event, and the card says so.
+  const imip = (method: "REQUEST" | "CANCEL", sequence: number, subject: string) => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Partner//Calendar//EN",
+      `METHOD:${method}`,
+      "BEGIN:VEVENT",
+      "UID:roadmap-review@partner.example",
+      `SEQUENCE:${sequence}`,
+      "DTSTAMP:20301201T120000Z",
+      "DTSTART;TZID=America/New_York:20301218T140000",
+      "DTEND;TZID=America/New_York:20301218T150000",
+      "SUMMARY:Roadmap review",
+      `STATUS:${method === "CANCEL" ? "CANCELLED" : "CONFIRMED"}`,
+      "ORGANIZER;CN=Olivia Chen:mailto:olivia@partner.example",
+      `ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${sam.email}`,
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ].join("\r\n");
+    return sendMail({
+      from: { name: "Olivia Chen", address: "olivia@partner.example" },
+      to: [{ name: sam.name, address: sam.email }],
+      subject,
+      text: subject,
+      attachments: [{ filename: "invite.ics", contentType: `text/calendar; method=${method}; charset=utf-8`, content: Buffer.from(ics) }],
+    });
+  };
+  await imip("REQUEST", 1, "Invitation: Roadmap review");
+  await imip("CANCEL", 0, "Cancelled: Roadmap review");
+
+  await open(page, sam, "/mail/inbox", { realTime: true });
+  await page.locator(".conv-row").filter({ hasText: "Cancelled: Roadmap review" }).locator(".row-subject").click();
+  const card = page.getByRole("region", { name: "Calendar event" }).filter({ hasText: "Cancelled: Roadmap review" });
+  await expect(card.getByRole("heading", { name: "Cancelled: Roadmap review" })).toBeVisible();
+  await expect(card).toContainText("The event is still in your calendar.");
+  await snap(page, testInfo, "35-calendar-stale-cancellation");
+  await card.getByRole("button", { name: "View in calendar" }).click();
+  await expect(event(page, "Roadmap review")).toHaveClass(/\bpending\b/);
+});
+
 test("shares a calendar, publishes a feed and adds holidays", async ({ page, request }, testInfo) => {
   await open(page, priya, "/calendar");
   await sidebar(page).getByRole("button", { name: "Options for Calendar" }).click();
@@ -241,6 +285,23 @@ test("shares a calendar, publishes a feed and adds holidays", async ({ page, req
   await page.keyboard.press("m");
   await expect(page).toHaveURL(/\/calendar\/month$/);
   await expect(event(page, "Christmas Day")).toBeVisible();
+  // Text on solid event colors meets the WCAG AA contrast ratio, 4.5:1.
+  const ratios = await page.locator(".ev-bar:not(.pending, .tentative, .declined)").evaluateAll((bars) => {
+    const luminance = (rgb: string) => {
+      const [r, g, b] = (rgb.match(/\d+/g) ?? []).map((c) => {
+        const s = Number(c) / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    return bars.map((bar) => {
+      const style = getComputedStyle(bar);
+      const [hi, lo] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+      return (hi + 0.05) / (lo + 0.05);
+    });
+  });
+  expect(ratios.length).toBeGreaterThan(0);
+  expect(Math.min(...ratios)).toBeGreaterThanOrEqual(4.5);
   await expect(toast(page, "Added holidays in United States.")).toBeHidden();
   await snap(page, testInfo, "30-calendar-month");
 });

@@ -543,6 +543,8 @@ export interface Invite {
   event_id: number;
   calendar_id: number;
   my_status?: PartStatus;
+  /** The calendar has the event cancelled, or the instance deleted; unapplied cancellations leave it false. */
+  event_cancelled: boolean;
   /** The calendar has a newer version of the event. */
   outdated: boolean;
   can_respond: boolean;

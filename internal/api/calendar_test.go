@@ -669,7 +669,9 @@ func TestInvitationInMessage(t *testing.T) {
 	bobU := e.user("bob@example.test", false)
 	bob := e.login("bob@example.test")
 	start := time.Date(2030, 9, 2, 16, 0, 0, 0, time.UTC)
-	receive := func(method string, spam bool, ev *ical.Event) *store.Message {
+	// receive delivers a message from Olivia. Unless the From address is
+	// verified, nothing in it is added to the calendar by itself.
+	receive := func(method string, spam, verified bool, ev *ical.Event) *store.Message {
 		t.Helper()
 		out := &email.Outgoing{From: email.Address{Name: "Olivia", Address: "olivia@remote.test"}, To: []email.Address{{Address: "bob@example.test"}},
 			Subject: ev.Summary, Text: "Join us", Calendar: (&ical.Calendar{Method: method, Events: []*ical.Event{ev}}).Encode(), CalendarMethod: method}
@@ -677,8 +679,7 @@ func TestInvitationInMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The sender is not verified, so nothing is added by itself.
-		m, err := e.d.DeliverLocal(ctx, bobU, &delivery.Inbound{Raw: raw, MailFrom: "olivia@remote.test", Spam: spam})
+		m, err := e.d.DeliverLocal(ctx, bobU, &delivery.Inbound{Raw: raw, MailFrom: "olivia@remote.test", Spam: spam, FromVerified: verified})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -690,7 +691,7 @@ func TestInvitationInMessage(t *testing.T) {
 			Attendees: []ical.Attendee{{Email: "bob@example.test", PartStat: ical.NeedsAction, RSVP: true}}}
 	}
 
-	m := receive("REQUEST", false, invitation("launch-1@remote.test", "Launch", start))
+	m := receive("REQUEST", false, false, invitation("launch-1@remote.test", "Launch", start))
 	iv := bob.invite(m.ID)
 	if iv == nil || iv.Method != "REQUEST" || iv.EventID != 0 || !iv.CanAdd || !iv.CanRespond || iv.OrganizerName != "Olivia" ||
 		iv.TimeZone != "Europe/Berlin" || !iv.Start.Equal(start) || !strings.Contains(iv.When, "2030") {
@@ -715,7 +716,7 @@ func TestInvitationInMessage(t *testing.T) {
 	// A published event is added without an organizer.
 	concert := &ical.Event{UID: "concert-7@remote.test", Summary: "Concert", Start: start.AddDate(0, 0, 1),
 		End: start.AddDate(0, 0, 1).Add(2 * time.Hour), Zone: "UTC", Status: "CONFIRMED"}
-	pm := receive("PUBLISH", false, concert)
+	pm := receive("PUBLISH", false, false, concert)
 	if iv := bob.invite(pm.ID); iv == nil || iv.Method != "PUBLISH" || !iv.CanAdd || iv.CanRespond {
 		t.Fatalf("published event card: %+v", iv)
 	}
@@ -729,11 +730,59 @@ func TestInvitationInMessage(t *testing.T) {
 	}
 
 	// Invitations in spam are not shown.
-	sm := receive("REQUEST", true, invitation("phish@remote.test", "Free money", start.AddDate(0, 0, 2)))
+	sm := receive("REQUEST", true, false, invitation("phish@remote.test", "Free money", start.AddDate(0, 0, 2)))
 	if iv := bob.invite(sm.ID); iv != nil {
 		t.Errorf("card of an invitation in spam: %+v", iv)
 	}
 	if code := bob.do("POST", fmt.Sprintf("/api/messages/%d/invite", sm.ID), map[string]string{}, nil); code != http.StatusBadRequest {
 		t.Errorf("adding an invitation in spam: %d", code)
+	}
+
+	// Cancellations may leave out when the event takes place; the card
+	// shows the time in the calendar then. It says the event is cancelled
+	// there only once the cancellation is applied, which takes a verified
+	// organizer.
+	olivia := &ical.Attendee{Email: "olivia@remote.test", Name: "Olivia"}
+	cancelLaunch := &ical.Event{UID: "launch-1@remote.test", Summary: "Launch", Sequence: 1, Status: "CANCELLED",
+		Organizer: olivia, Attendees: []ical.Attendee{{Email: "bob@example.test"}}}
+	cm := receive("CANCEL", false, false, cancelLaunch)
+	iv = bob.invite(cm.ID)
+	if iv == nil || iv.Method != "CANCEL" || !iv.Cancelled || iv.EventID != added.EventID || iv.EventCancelled || !iv.Start.Equal(start) ||
+		!iv.End.Equal(start.Add(time.Hour)) || iv.AllDay || iv.TimeZone != "Europe/Berlin" || !strings.Contains(iv.When, "Mon Sep 2, 2030") {
+		t.Fatalf("card of a cancellation not applied: %+v", iv)
+	}
+	if evs := window(start); len(evs) != 1 || evs[0].Status != store.EventConfirmed {
+		t.Fatalf("calendar after a cancellation not applied: %+v", evs)
+	}
+	vm := receive("CANCEL", false, true, cancelLaunch)
+	if evs := window(start); len(evs) != 1 || evs[0].Status != store.EventCancelled {
+		t.Fatalf("calendar after a verified cancellation: %+v", evs)
+	}
+	for _, id := range []int64{cm.ID, vm.ID} {
+		if iv := bob.invite(id); iv == nil || !iv.Cancelled || !iv.EventCancelled || !iv.Start.Equal(start) {
+			t.Errorf("card of cancellation %d once applied: %+v", id, iv)
+		}
+	}
+
+	// A cancelled instance is deleted from its series.
+	standup := invitation("standup-3@remote.test", "Standup", start.AddDate(0, 0, 3))
+	standup.RRule = "FREQ=WEEKLY;COUNT=4"
+	var joined inviteView
+	bob.must("POST", fmt.Sprintf("/api/messages/%d/invite", receive("REQUEST", false, false, standup).ID), map[string]string{"status": store.PartAccepted}, &joined)
+	if joined.EventID == 0 || joined.Repeat == "" {
+		t.Fatalf("card after joining a series: %+v", joined)
+	}
+	second := standup.Start.AddDate(0, 0, 7)
+	om := receive("CANCEL", false, true, &ical.Event{UID: standup.UID, Summary: "Standup", Sequence: 1, RecurrenceID: second,
+		Status: "CANCELLED", Organizer: olivia, Attendees: []ical.Attendee{{Email: "bob@example.test"}}})
+	if evs := window(second); len(evs) != 0 {
+		t.Fatalf("calendar after cancelling an instance: %+v", evs)
+	}
+	if evs := window(second.AddDate(0, 0, 7)); len(evs) != 1 || evs[0].Title != "Standup" {
+		t.Fatalf("next instance: %+v", evs)
+	}
+	if iv := bob.invite(om.ID); iv == nil || !iv.Cancelled || !iv.EventCancelled || iv.EventID != joined.EventID || !iv.Start.Equal(second) ||
+		!iv.End.Equal(second.Add(time.Hour)) || iv.Repeat != "" || !strings.Contains(iv.When, "Thu Sep 12, 2030") {
+		t.Fatalf("card of a cancelled instance: %+v", iv)
 	}
 }

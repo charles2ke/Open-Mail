@@ -143,8 +143,12 @@ func (p *Prop) line() string {
 	return s.String()
 }
 
+// paramEscaper encodes carets and double quotes in parameter values as
+// RFC 6868 describes, matching unescapeParam.
+var paramEscaper = strings.NewReplacer("^", "^^", `"`, "^'")
+
 func quoteParam(v string) string {
-	v = strings.NewReplacer("^", "^^", `"`, "^'").Replace(stripControl(v, true))
+	v = paramEscaper.Replace(stripControl(v, true))
 	if strings.ContainsAny(v, ";:,") {
 		return `"` + v + `"`
 	}
