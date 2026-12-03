@@ -287,6 +287,8 @@ type messageView struct {
 	Unsubscribe    string         `json:"unsubscribe,omitempty"`
 	Auth           *authSummary   `json:"auth,omitempty"`
 	OriginalSender *email.Address `json:"sender,omitempty"`
+	// Invite is the event the message carries, if any.
+	Invite *inviteView `json:"invite,omitempty"`
 }
 
 var rasterImages = map[string]bool{
@@ -351,6 +353,11 @@ func (a *API) getMessage(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	v.Auth = a.authSummary(p)
 	if len(p.Sender) > 0 && len(p.From) > 0 && !strings.EqualFold(p.Sender[0].Address, p.From[0].Address) {
 		v.OriginalSender = &p.Sender[0]
+	}
+	if invitesShown(mb) {
+		if v.Invite, err = a.inviteFor(ctx, c.user, raw, p); err != nil {
+			a.log.Warn("reading invitation failed", "user", c.user.Email, "message", id, "err", err)
+		}
 	}
 	return ok(w, v)
 }

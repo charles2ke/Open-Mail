@@ -256,7 +256,88 @@ ALTER TABLE queue ADD COLUMN spam INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE queue ADD COLUMN sender_verified INTEGER NOT NULL DEFAULT 0;
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3}
+const schemaV4 = `
+CREATE TABLE calendars (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	color TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
+	is_default INTEGER NOT NULL DEFAULT 0,
+	-- Holiday calendars list the computed public holidays of a country and
+	-- hold no events.
+	holiday_region TEXT NOT NULL DEFAULT '',
+	-- Secret of the public iCalendar feed; NULL when the feed is off.
+	feed_token TEXT,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX calendars_user ON calendars(user_id);
+CREATE UNIQUE INDEX calendars_default ON calendars(user_id) WHERE is_default = 1;
+CREATE UNIQUE INDEX calendars_feed ON calendars(feed_token) WHERE feed_token IS NOT NULL;
+
+CREATE TABLE calendar_shares (
+	calendar_id INTEGER NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	role TEXT NOT NULL,
+	color TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (calendar_id, user_id)
+) WITHOUT ROWID;
+CREATE INDEX calendar_shares_user ON calendar_shares(user_id);
+
+-- Times are Unix seconds. Recurring events are stored once (with rrule);
+-- changed instances are extra rows with the same uid whose recurrence_id
+-- is the original start of the instance. until_at is the end of the last
+-- instance, or 253402300799 for endless series.
+CREATE TABLE calendar_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	calendar_id INTEGER NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+	uid TEXT NOT NULL,
+	recurrence_id INTEGER NOT NULL DEFAULT 0,
+	kind TEXT NOT NULL DEFAULT 'event',
+	title TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
+	location TEXT NOT NULL DEFAULT '',
+	start_at INTEGER NOT NULL,
+	end_at INTEGER NOT NULL,
+	until_at INTEGER NOT NULL,
+	all_day INTEGER NOT NULL DEFAULT 0,
+	time_zone TEXT NOT NULL DEFAULT '',
+	rrule TEXT NOT NULL DEFAULT '',
+	exdates TEXT NOT NULL DEFAULT '',
+	busy INTEGER NOT NULL DEFAULT 1,
+	status TEXT NOT NULL DEFAULT 'confirmed',
+	organizer TEXT NOT NULL DEFAULT '',
+	organizer_name TEXT NOT NULL DEFAULT '',
+	-- The owner's address an invitation was sent to; empty for events the
+	-- owner organizes.
+	invited_as TEXT NOT NULL DEFAULT '',
+	sequence INTEGER NOT NULL DEFAULT 0,
+	oof_decline TEXT NOT NULL DEFAULT '',
+	oof_message TEXT NOT NULL DEFAULT '',
+	oof_reply INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE (calendar_id, uid, recurrence_id)
+);
+CREATE INDEX calendar_events_range ON calendar_events(calendar_id, start_at, until_at);
+
+CREATE TABLE event_attendees (
+	event_id INTEGER NOT NULL REFERENCES calendar_events(id) ON DELETE CASCADE,
+	email TEXT NOT NULL COLLATE NOCASE,
+	name TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'needs-action',
+	optional INTEGER NOT NULL DEFAULT 0,
+	pos INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (event_id, email)
+) WITHOUT ROWID;
+
+-- Whether the From address of mail from the internet whose local delivery
+-- is retried passed DMARC.
+ALTER TABLE queue ADD COLUMN from_verified INTEGER NOT NULL DEFAULT 0;
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

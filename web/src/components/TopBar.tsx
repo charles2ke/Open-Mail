@@ -1,6 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { CircleHelp, LogOut, Menu as MenuIcon, Search, Settings, Shield, SlidersHorizontal, UserRound, BookUser, X } from "lucide-react";
-import { navigate, Link } from "../router";
+import {
+  BookUser,
+  CalendarDays,
+  CircleHelp,
+  LogOut,
+  Mail,
+  Menu as MenuIcon,
+  Search,
+  Settings,
+  Shield,
+  SlidersHorizontal,
+  UserRound,
+  X,
+} from "lucide-react";
+import { navigate, Link, useLocation } from "../router";
 import { useSession } from "../session";
 import { avatarColor, initials } from "../util";
 import { Menu } from "./Menu";
@@ -89,6 +102,7 @@ function AdvancedSearch({ onSearch }: { onSearch: (q: string) => void }) {
 
 export function TopBar({ query, onToggleSidebar, onShowShortcuts }: TopBarProps) {
   const { user, logout } = useSession();
+  const inCalendar = useLocation().segments[0] === "calendar";
   const [text, setText] = useState(query);
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => setText(query), [query]);
@@ -188,6 +202,15 @@ export function TopBar({ query, onToggleSidebar, onShowShortcuts }: TopBarProps)
         <button className="icon-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={onShowShortcuts}>
           <CircleHelp size={22} />
         </button>
+        {inCalendar ? (
+          <Link to="/mail/inbox" className="icon-btn" aria-label="Mail" title="Mail">
+            <Mail size={22} />
+          </Link>
+        ) : (
+          <Link to="/calendar" className="icon-btn" aria-label="Calendar" title="Calendar">
+            <CalendarDays size={22} />
+          </Link>
+        )}
         <Link to="/settings" className="icon-btn" aria-label="Settings" title="Settings">
           <Settings size={22} />
         </Link>
@@ -204,6 +227,7 @@ export function TopBar({ query, onToggleSidebar, onShowShortcuts }: TopBarProps)
             { heading: user.display_name ? `${user.display_name} · ${user.email}` : user.email },
             { label: "Manage your account", icon: <UserRound size={16} />, onSelect: () => navigate("/settings/account") },
             { label: "Contacts", icon: <BookUser size={16} />, onSelect: () => navigate("/contacts") },
+            { label: "Calendar", icon: <CalendarDays size={16} />, onSelect: () => navigate("/calendar") },
             user.is_admin && { label: "Administration", icon: <Shield size={16} />, onSelect: () => navigate("/admin") },
             "separator",
             { label: "Sign out", icon: <LogOut size={16} />, onSelect: () => void logout() },

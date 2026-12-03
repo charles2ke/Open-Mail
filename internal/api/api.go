@@ -459,6 +459,8 @@ func (a *API) routes() {
 	a.handleAdmin("DELETE /api/admin/queue/{id}", a.adminDeleteQueue)
 	a.handleAdmin("GET /api/admin/audit", a.adminAudit)
 
+	a.calendarRoutes()
+
 	a.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such API endpoint")
 	})

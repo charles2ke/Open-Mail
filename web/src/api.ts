@@ -4,11 +4,21 @@ import type {
   Alias,
   AttachmentRef,
   AuditPage,
+  Calendar,
+  CalendarEvent,
+  CalendarShare,
+  CalendarSharing,
   ComposeState,
   Contact,
   DNSRecord,
   Domain,
+  EventInput,
+  EventList,
+  EventScope,
   Filter,
+  HolidayRegion,
+  ImportResult,
+  Invite,
   Label,
   ListResult,
   ListView,
@@ -16,6 +26,7 @@ import type {
   MessageAction,
   MessageView,
   Overview,
+  PartStatus,
   QueueEntry,
   SaveDraftResult,
   SenderPref,
@@ -52,6 +63,10 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   const headers: Record<string, string> = {};
   let payload: BodyInit | undefined;
   if (body instanceof FormData) {
+    payload = body;
+  } else if (body instanceof Blob) {
+    // Files are sent as they are, such as an iCalendar file to import.
+    headers["Content-Type"] = body.type || "application/octet-stream";
     payload = body;
   } else if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -152,6 +167,40 @@ export const api = {
   setSender: (address: string, kind: "trusted" | "blocked") => post<unknown>("/api/senders", { address, kind }),
   deleteSender: (address: string) => del<unknown>(`/api/senders?address=${encodeURIComponent(address)}`),
 
+  calendars: () => get<Calendar[]>("/api/calendars"),
+  createCalendar: (body: { name?: string; color?: string; description?: string; holiday_region?: string }) =>
+    post<Calendar>("/api/calendars", body),
+  updateCalendar: (id: number, body: { name?: string; color?: string; description?: string }) =>
+    patch<Calendar>(`/api/calendars/${id}`, body),
+  deleteCalendar: (id: number) => del<unknown>(`/api/calendars/${id}`),
+  calendarSharing: (id: number) => get<CalendarSharing>(`/api/calendars/${id}/sharing`),
+  shareCalendar: (id: number, email: string, role: CalendarShare["role"]) =>
+    put<CalendarSharing>(`/api/calendars/${id}/shares`, { email, role }),
+  unshareCalendar: (id: number, email: string) => del<CalendarSharing>(`/api/calendars/${id}/shares/${encodeURIComponent(email)}`),
+  setCalendarFeed: (id: number, enabled: boolean) => post<CalendarSharing>(`/api/calendars/${id}/feed`, { enabled }),
+  importCalendar: (id: number, file: Blob) => request<ImportResult>("POST", `/api/calendars/${id}/import`, file),
+  holidayRegions: () => get<HolidayRegion[]>("/api/holidays/regions"),
+
+  events: (from: string, to: string, calendars?: number[], signal?: AbortSignal) => {
+    const params = new URLSearchParams({ from, to });
+    if (calendars) params.set("calendars", calendars.join(","));
+    return get<EventList>(`/api/calendar/events?${params}`, signal);
+  },
+  event: (id: number, instance?: string) =>
+    get<CalendarEvent>(`/api/calendar/events/${id}${instance ? `?instance=${encodeURIComponent(instance)}` : ""}`),
+  createEvent: (body: EventInput) => post<CalendarEvent>("/api/calendar/events", body),
+  updateEvent: (id: number, body: EventInput, scope: EventScope = "all", instance?: string) =>
+    put<CalendarEvent>(`/api/calendar/events/${id}?${scopeParams(scope, instance)}`, body),
+  deleteEvent: (id: number, scope: EventScope = "all", instance?: string, notify = true) =>
+    del<unknown>(`/api/calendar/events/${id}?${scopeParams(scope, instance, notify)}`),
+  rsvp: (id: number, status: PartStatus, opts: { instance?: string; scope?: "this" | "all"; comment?: string } = {}) =>
+    post<CalendarEvent>(`/api/calendar/events/${id}/rsvp?${scopeParams(opts.scope ?? "all", opts.instance)}`, {
+      status,
+      comment: opts.comment ?? "",
+    }),
+  answerInvite: (messageId: number, status?: PartStatus, comment = "") =>
+    post<Invite>(`/api/messages/${messageId}/invite`, { status: status ?? "", comment }),
+
   admin: {
     overview: () => get<Overview>("/api/admin/overview"),
     domains: () => get<Domain[]>("/api/admin/domains"),
@@ -213,6 +262,17 @@ export function uploadFile(file: File, onProgress: (p: number) => void, signal?:
     form.append("file", file, file.name);
     xhr.send(form);
   });
+}
+
+function scopeParams(scope: EventScope, instance?: string, notify = true): URLSearchParams {
+  const p = new URLSearchParams({ scope });
+  if (instance) p.set("instance", instance);
+  if (!notify) p.set("notify", "0");
+  return p;
+}
+
+export function calendarExportURL(id: number) {
+  return `/api/calendars/${id}/export`;
 }
 
 export function attachmentURL(messageId: number, part: string, download = false) {

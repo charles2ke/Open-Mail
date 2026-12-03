@@ -39,10 +39,22 @@ func isAutomated(p *email.Message, mailFrom string) bool {
 	return strings.HasPrefix(local, "owner-") || strings.HasSuffix(local, "-request") || strings.HasPrefix(local, "bounce")
 }
 
+// maybeVacationReply answers a message with the user's vacation
+// responder or, when that is off, the message of the out-of-office event
+// they are in.
 func (d *Deliverer) maybeVacationReply(ctx context.Context, u *store.User, p *email.Message, mailFrom string) error {
-	v := u.Settings.Vacation
-	if !v.Active(d.now()) || mailFrom == "" || !email.ValidAddress(mailFrom) || isAutomated(p, mailFrom) {
+	if mailFrom == "" || !email.ValidAddress(mailFrom) || isAutomated(p, mailFrom) {
 		return nil
+	}
+	v := u.Settings.Vacation
+	subject, body := strings.TrimSpace(v.Subject), v.Body
+	vacation := v.Active(d.now())
+	if !vacation {
+		oof, err := d.st.ActiveOutOfOffice(ctx, u.ID, d.now())
+		if err != nil || oof == nil {
+			return err
+		}
+		subject, body = "Automatic reply: "+p.Subject, oof.OOFMessage
 	}
 	own, err := d.st.SenderAddresses(ctx, u)
 	if err != nil {
@@ -71,21 +83,19 @@ func (d *Deliverer) maybeVacationReply(ctx context.Context, u *store.User, p *em
 	if !addressed {
 		return nil
 	}
-	if v.ContactsOnly && !d.st.IsContact(ctx, u.ID, mailFrom) {
+	if vacation && v.ContactsOnly && !d.st.IsContact(ctx, u.ID, mailFrom) {
 		return nil
+	}
+	switch {
+	case p.Subject == "" && (subject == "" || !vacation):
+		subject = "Automatic reply"
+	case subject == "":
+		subject = "Re: " + p.Subject
 	}
 	ok, err := d.st.ClaimVacationReply(ctx, u.ID, mailFrom, VacationInterval)
 	if err != nil || !ok {
 		return err
 	}
-	subject := strings.TrimSpace(v.Subject)
-	if subject == "" {
-		subject = "Re: " + p.Subject
-		if p.Subject == "" {
-			subject = "Automatic reply"
-		}
-	}
-	body := v.Body
 	if strings.TrimSpace(body) == "" {
 		body = "I am currently away and will reply when I return."
 	}

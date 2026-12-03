@@ -28,10 +28,11 @@ type QueueEntry struct {
 	Subject    string `json:"subject"`
 	SentCopyID int64  `json:"sent_copy_id"`
 	Scheduled  bool   `json:"scheduled"`
-	// Spam and SenderVerified are the verdict of the inbound checks for
-	// mail from the internet whose local delivery is retried.
+	// Spam, SenderVerified and FromVerified are the verdict of the inbound
+	// checks for mail from the internet whose local delivery is retried.
 	Spam           bool         `json:"-"`
 	SenderVerified bool         `json:"-"`
+	FromVerified   bool         `json:"-"`
 	Size           int64        `json:"size"`
 	Data           []byte       `json:"-"`
 	CreatedAt      time.Time    `json:"created_at"`
@@ -69,8 +70,9 @@ func (s *Store) Enqueue(ctx context.Context, e *QueueEntry, rcpts []string, notB
 		if e.UserID > 0 {
 			userID = e.UserID
 		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified)
+		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified, from_verified)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified,
+			e.FromVerified)
 		if err != nil {
 			return err
 		}
@@ -112,9 +114,9 @@ func getQueueEntryTx(ctx context.Context, q queryer, id int64, withData bool) (*
 	if withData {
 		dataCol = "data"
 	}
-	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled, spam, sender_verified
+	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled, spam, sender_verified, from_verified
 		FROM queue WHERE id = ?`, id).Scan(&e.ID, &userID, &e.MailFrom, &e.MessageID, &e.Subject, &e.SentCopyID, &e.Size, &e.Data, &created, &e.Scheduled,
-		&e.Spam, &e.SenderVerified)
+		&e.Spam, &e.SenderVerified, &e.FromVerified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
