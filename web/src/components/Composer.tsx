@@ -11,12 +11,12 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Maximize2, Minimize2, Minus, Paperclip, Trash2, Type, X } from "lucide-react";
+import { ChevronDown, Lock, Maximize2, Minimize2, Minus, Paperclip, Trash2, Type, X } from "lucide-react";
 import { api, ApiError, errorMessage, refURL, uploadFile } from "../api";
 import { keys } from "../queries";
 import { navigate } from "../router";
 import { useSession } from "../session";
-import type { Address, AttachmentRef, ComposeState, SendResult } from "../types";
+import type { Address, AttachmentRef, ComposeState, SecureOptions, SendResult } from "../types";
 import { formatBytes, fullDate, isValidEmail, toLocalInput } from "../util";
 import { useDialogs } from "./Dialog";
 import { Editor, type EditorHandle } from "./Editor";
@@ -25,6 +25,8 @@ import { RecipientField } from "./Recipients";
 import { useToast } from "./Toasts";
 
 type ReplyMode = "reply" | "reply_all" | "forward";
+
+const minSecurePassword = 8;
 
 interface ComposerAPI {
   compose: (prefill?: Partial<ComposeState>) => void;
@@ -245,6 +247,9 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
   const [formatting, setFormatting] = useState(false);
   const [status, setStatus] = useState<"" | "saving" | "saved" | "error">("");
   const [sending, setSending] = useState(false);
+  // secure, when set, sends the message encrypted with a password. It is
+  // never saved with the draft.
+  const [secure, setSecure] = useState<SecureOptions | null>(null);
   const [dragging, setDragging] = useState(false);
 
   const editor = useRef<EditorHandle>(null);
@@ -430,6 +435,16 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       toast.error(new Error("Remove the attachments that failed to upload."));
       return;
     }
+    if (secure) {
+      if (secure.password.length < minSecurePassword) {
+        toast.error(new Error(`The password for the secure message must have at least ${minSecurePassword} characters.`));
+        return;
+      }
+      if (secure.hint && secure.hint.toLowerCase().includes(secure.password.toLowerCase())) {
+        toast.error(new Error("The password hint must not contain the password."));
+        return;
+      }
+    }
     const text = new DOMParser().parseFromString(editor.current?.html() ?? "", "text/html").body.textContent?.trim();
     if (!f.subject.trim() && !text && attsRef.current.length === 0) {
       const ok = await dialogs.confirm({ title: "Send an empty message?", message: "This message has no subject or text.", confirmLabel: "Send" });
@@ -440,6 +455,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
     await chain.current.catch(() => {});
     const { state } = snapshot();
     if (scheduleAt) state.schedule_at = scheduleAt.toISOString();
+    if (secure) state.secure = secure;
     try {
       const res = await api.send(state);
       closed.current = true;
@@ -684,6 +700,40 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
               </ul>
             )}
           </Editor>
+          {secure && (
+            <div className="compose-secure" role="group" aria-label="Secure message">
+              <p className="compose-secure-note">
+                <Lock size={14} aria-hidden="true" /> Recipients get a link and read the message on this server with the password. Share
+                the password with them some other way, not by email.
+              </p>
+              <div className="compose-secure-fields">
+                <input
+                  type="password"
+                  placeholder="Password (8+ characters)"
+                  aria-label="Secure message password"
+                  autoComplete="new-password"
+                  value={secure.password}
+                  onChange={(e) => setSecure({ ...secure, password: e.target.value })}
+                />
+                <input
+                  placeholder="Password hint (optional)"
+                  aria-label="Password hint"
+                  maxLength={200}
+                  value={secure.hint}
+                  onChange={(e) => setSecure({ ...secure, hint: e.target.value })}
+                />
+                <select
+                  aria-label="Expires after"
+                  value={secure.expires_days}
+                  onChange={(e) => setSecure({ ...secure, expires_days: Number(e.target.value) })}
+                >
+                  <option value={1}>Expires in 1 day</option>
+                  <option value={7}>Expires in 1 week</option>
+                  <option value={30}>Expires in 30 days</option>
+                </select>
+              </div>
+            </div>
+          )}
           <footer className="compose-foot">
             <div className="send-group">
               <button className="btn primary send" disabled={sending} onClick={() => void send()} title="Send (Ctrl+Enter)">
@@ -721,6 +771,16 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
             </button>
             <button type="button" className="icon-btn" aria-label="Attach files" title="Attach files" onClick={() => fileInput.current?.click()}>
               <Paperclip size={20} />
+            </button>
+            <button
+              type="button"
+              className={"icon-btn" + (secure ? " on" : "")}
+              aria-pressed={!!secure}
+              aria-label="Send as secure message"
+              title={secure ? "Secure message: on" : "Send as secure message (password-protected)"}
+              onClick={() => setSecure(secure ? null : { password: "", hint: "", expires_days: 7 })}
+            >
+              <Lock size={20} />
             </button>
             <input
               ref={fileInput}

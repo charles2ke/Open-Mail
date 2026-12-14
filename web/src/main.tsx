@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError } from "./api";
 import { App } from "./App";
+import { SecureMessagePage } from "./components/SecureMessage";
 import "./styles.css";
 
 const queryClient = new QueryClient({
@@ -15,10 +16,14 @@ const queryClient = new QueryClient({
   },
 });
 
+// Recipients of secure messages open /secure/<token> from an email; the page
+// works without signing in.
+const secureToken = /^\/secure\/([A-Za-z0-9_-]+)\/?$/.exec(location.pathname)?.[1];
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      {secureToken ? <SecureMessagePage token={secureToken} /> : <App />}
     </QueryClientProvider>
   </StrictMode>,
 );

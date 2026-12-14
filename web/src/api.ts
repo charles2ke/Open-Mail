@@ -29,6 +29,8 @@ import type {
   PartStatus,
   QueueEntry,
   SaveDraftResult,
+  SecureInfo,
+  SecureMessage,
   SenderPref,
   SendResult,
   SessionInfo,
@@ -140,6 +142,10 @@ export const api = {
   saveDraft: (state: ComposeState) => post<SaveDraftResult>("/api/drafts", state),
   send: (state: ComposeState) => post<SendResult>("/api/send", state),
   outbox: () => get<QueueEntry[]>("/api/outbox"),
+  revokeSecure: (messageId: number) => post<unknown>(`/api/messages/${messageId}/secure/revoke`),
+  secureInfo: (token: string) => get<SecureInfo>(`/api/secure/${encodeURIComponent(token)}`),
+  openSecure: (token: string, password: string) =>
+    post<SecureMessage>(`/api/secure/${encodeURIComponent(token)}/open`, { password }),
   cancelSend: (queueId: number) => post<{ draft_id: number }>(`/api/outbox/${queueId}/cancel`),
 
   contacts: (q = "", saved = false) =>

@@ -197,6 +197,39 @@ export interface MessageView extends Message {
   auth?: AuthSummary;
   sender?: Address;
   invite?: Invite;
+  /** Set on Sent messages that were sent as secure messages. */
+  secure?: SecureStatus;
+}
+
+/** The status of a secure message, as its sender sees it. */
+export interface SecureStatus {
+  expires_at: string;
+  opened_at?: string;
+  failed_attempts: number;
+}
+
+/** Asks for a message to be sent encrypted with a password. */
+export interface SecureOptions {
+  password: string;
+  hint: string;
+  expires_days: number;
+}
+
+/** What anyone with the link sees of a secure message. */
+export interface SecureInfo {
+  from: Address;
+  subject: string;
+  hint?: string;
+  expires_at: string;
+  attempts_left: number;
+}
+
+export interface SecureMessage extends SecureInfo {
+  to: Address[];
+  cc: Address[];
+  date: string;
+  body: Rendered;
+  attachments: { filename: string; content_type: string; size: number; data: string }[];
 }
 
 export interface Thread {
@@ -226,6 +259,7 @@ export interface ComposeState {
   in_reply_to_id?: number;
   forward_of_id?: number;
   schedule_at?: string;
+  secure?: SecureOptions;
 }
 
 export interface Upload {
