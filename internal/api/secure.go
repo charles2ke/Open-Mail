@@ -188,7 +188,11 @@ func secureInfoOf(m *store.SecureMessage) secureInfoView {
 }
 
 func (a *API) secureInfo(w http.ResponseWriter, r *http.Request) error {
-	_, m, err := a.secureMessage(r)
+	token := r.PathValue("token")
+	if !securemail.ValidToken(token) {
+		return store.ErrNotFound
+	}
+	m, err := a.st.GetSecureMessageInfo(r.Context(), securemail.ID(token))
 	if err != nil {
 		return err
 	}

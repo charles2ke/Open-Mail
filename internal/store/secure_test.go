@@ -31,6 +31,11 @@ func TestSecureMessages(t *testing.T) {
 		string(got.Sealed.Data) != "data" || got.Sealed.Params != sealed.Params || !got.OpenedAt.IsZero() {
 		t.Fatalf("get: %+v %v", got, err)
 	}
+	info, err := s.GetSecureMessageInfo(ctx, "abc")
+	if err != nil || info.Subject != "Hi" || info.Hint != "pet" || info.FromAddr != u.Email ||
+		len(info.Sealed.Data) != 0 || len(info.Sealed.Salt) != 0 || len(info.Sealed.Nonce) != 0 {
+		t.Fatalf("info: %+v %v", info, err)
+	}
 	if st, err := s.SecureStatusForSent(ctx, u.ID, 42); err != nil || st == nil || st.OpenedAt != nil {
 		t.Fatalf("status: %+v %v", st, err)
 	}
@@ -83,6 +88,9 @@ func TestSecureMessages(t *testing.T) {
 	}
 	if _, err := s.GetSecureMessage(ctx, "old"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expired: %v", err)
+	}
+	if _, err := s.GetSecureMessageInfo(ctx, "old"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired info: %v", err)
 	}
 	if err := s.Cleanup(ctx); err != nil {
 		t.Fatal(err)

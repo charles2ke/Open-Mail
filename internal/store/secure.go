@@ -82,6 +82,23 @@ func (s *Store) GetSecureMessage(ctx context.Context, id string) (*SecureMessage
 	return &m, nil
 }
 
+// GetSecureMessageInfo returns public metadata without loading the ciphertext.
+func (s *Store) GetSecureMessageInfo(ctx context.Context, id string) (*SecureMessage, error) {
+	var m SecureMessage
+	var expires int64
+	err := s.db.QueryRowContext(ctx, `SELECT from_name, from_addr, subject, hint, failed_attempts, expires_at
+		FROM secure_messages WHERE id = ? AND expires_at > ?`, id, time.Now().Unix()).
+		Scan(&m.FromName, &m.FromAddr, &m.Subject, &m.Hint, &m.FailedAttempts, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.ExpiresAt = fromUnix(expires)
+	return &m, nil
+}
+
 // SecureMessageFailed records a wrong password for a secure message and
 // returns how many attempts are left. The message is deleted once max wrong
 // passwords have been given.
