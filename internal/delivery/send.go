@@ -16,6 +16,10 @@ var ErrNoRecipients = errors.New("add at least one recipient")
 type SendRequest struct {
 	User    *store.User
 	Message *email.Outgoing
+	// Wire, if set, is sent to the recipients instead of Message, which is
+	// then only kept in the Sent folder (used for secure messages). It
+	// should have the same Message-ID and recipients as Message.
+	Wire *email.Outgoing
 	// DraftID is the draft being sent; it is deleted afterwards.
 	DraftID int64
 	// ReplyToID is the message being answered; it gets the \Answered flag.
@@ -70,7 +74,11 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	if err != nil {
 		return nil, err
 	}
-	wireRaw, err := o.Build(false)
+	wire := o
+	if req.Wire != nil {
+		wire = req.Wire
+	}
+	wireRaw, err := wire.Build(false)
 	if err != nil {
 		return nil, err
 	}

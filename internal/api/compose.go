@@ -50,6 +50,8 @@ type composeState struct {
 	InReplyToID int64           `json:"in_reply_to_id,omitempty"`
 	ForwardOfID int64           `json:"forward_of_id,omitempty"`
 	ScheduleAt  *time.Time      `json:"schedule_at,omitempty"`
+	// Secure sends the message encrypted with a password; see secure.go.
+	Secure *secureOptions `json:"secure,omitempty"`
 }
 
 func newComposeState() *composeState {
@@ -316,6 +318,11 @@ func (a *API) send(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 	if len(o.To)+len(o.Cc)+len(o.Bcc) == 0 {
 		return delivery.ErrNoRecipients
 	}
+	if cs.Secure != nil {
+		if err := cs.Secure.validate(); err != nil {
+			return err
+		}
+	}
 	delay := time.Duration(c.user.Settings.UndoSendSeconds) * time.Second
 	scheduled := false
 	if cs.ScheduleAt != nil {
@@ -336,8 +343,14 @@ func (a *API) send(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 			draftID = m.ID
 		}
 	}
-	res, err := a.d.Send(ctx, delivery.SendRequest{User: c.user, Message: o, DraftID: draftID,
-		ReplyToID: cs.InReplyToID, ForwardOfID: cs.ForwardOfID, Delay: delay, Scheduled: scheduled})
+	req := delivery.SendRequest{User: c.user, Message: o, DraftID: draftID,
+		ReplyToID: cs.InReplyToID, ForwardOfID: cs.ForwardOfID, Delay: delay, Scheduled: scheduled}
+	var res *delivery.SendResult
+	if cs.Secure != nil {
+		res, err = a.sendSecure(ctx, r, c.user, o, cs.Secure, req)
+	} else {
+		res, err = a.d.Send(ctx, req)
+	}
 	if err != nil {
 		return err
 	}
@@ -388,6 +401,11 @@ func (a *API) cancelSend(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	}
 	if _, err := a.st.CancelQueued(ctx, c.user.ID, id); err != nil {
 		return err
+	}
+	if e.SentCopyID > 0 {
+		if _, err := a.st.RevokeSecureMessages(ctx, c.user.ID, e.SentCopyID); err != nil {
+			a.log.Warn("revoking secure message failed", "err", err)
+		}
 	}
 	drafts, err := a.st.MailboxBySpecial(ctx, c.user.ID, store.SpecialDrafts)
 	if err != nil {

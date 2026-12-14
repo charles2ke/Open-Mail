@@ -289,6 +289,9 @@ type messageView struct {
 	OriginalSender *email.Address `json:"sender,omitempty"`
 	// Invite is the event the message carries, if any.
 	Invite *inviteView `json:"invite,omitempty"`
+	// Secure is the status of the secure message this Sent message was
+	// sent as, if any.
+	Secure *store.SecureStatus `json:"secure,omitempty"`
 }
 
 var rasterImages = map[string]bool{
@@ -357,6 +360,11 @@ func (a *API) getMessage(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	if invitesShown(mb) {
 		if v.Invite, err = a.inviteFor(ctx, c.user, raw, p); err != nil {
 			a.log.Warn("reading invitation failed", "user", c.user.Email, "message", id, "err", err)
+		}
+	}
+	if mb.SpecialUse == store.SpecialSent {
+		if v.Secure, err = a.st.SecureStatusForSent(ctx, c.user.ID, m.ID); err != nil {
+			return err
 		}
 	}
 	return ok(w, v)

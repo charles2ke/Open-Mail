@@ -1,0 +1,94 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/charles2ke/TitoMail/internal/securemail"
+)
+
+func TestSecureMessages(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "alice@example.com")
+	sealed := securemail.Sealed{Params: securemail.Params{Time: 2, Memory: 1024, Threads: 1},
+		Salt: []byte("salt"), Nonce: []byte("nonce"), Data: []byte("data")}
+	m := &SecureMessage{ID: "abc", UserID: u.ID, FromAddr: u.Email, Subject: "Hi", Hint: "pet", Sealed: sealed,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.CreateSecureMessage(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSecureMessage(ctx, m); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if err := s.SetSecureMessageSent(ctx, "abc", 42); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetSecureMessage(ctx, "abc")
+	if err != nil || got.Subject != "Hi" || got.Hint != "pet" || got.SentMessageID != 42 ||
+		string(got.Sealed.Data) != "data" || got.Sealed.Params != sealed.Params || !got.OpenedAt.IsZero() {
+		t.Fatalf("get: %+v %v", got, err)
+	}
+	if st, err := s.SecureStatusForSent(ctx, u.ID, 42); err != nil || st == nil || st.OpenedAt != nil {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+	if st, err := s.SecureStatusForSent(ctx, u.ID+1, 42); err != nil || st != nil {
+		t.Fatalf("other user's status: %+v %v", st, err)
+	}
+	if left, err := s.SecureMessageFailed(ctx, "abc", 3); err != nil || left != 2 {
+		t.Fatalf("failed: %d %v", left, err)
+	}
+	if err := s.SecureMessageOpened(ctx, "abc"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.SecureStatusForSent(ctx, u.ID, 42)
+	if err != nil || st.OpenedAt == nil || st.FailedAttempts != 1 {
+		t.Fatalf("status after opening: %+v %v", st, err)
+	}
+	// Too many wrong passwords delete the message.
+	if left, err := s.SecureMessageFailed(ctx, "abc", 3); err != nil || left != 1 {
+		t.Fatalf("failed: %d %v", left, err)
+	}
+	if left, err := s.SecureMessageFailed(ctx, "abc", 3); err != nil || left != 0 {
+		t.Fatalf("failed: %d %v", left, err)
+	}
+	if _, err := s.GetSecureMessage(ctx, "abc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after too many attempts: %v", err)
+	}
+	if _, err := s.SecureMessageFailed(ctx, "abc", 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed after deletion: %v", err)
+	}
+
+	// Revoking.
+	m.ID, m.SentMessageID = "def", 43
+	if err := s.CreateSecureMessage(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.RevokeSecureMessages(ctx, u.ID+1, 43); err != nil || n != 0 {
+		t.Fatalf("revoke as other user: %d %v", n, err)
+	}
+	if n, err := s.RevokeSecureMessages(ctx, u.ID, 43); err != nil || n != 1 {
+		t.Fatalf("revoke: %d %v", n, err)
+	}
+	if _, err := s.GetSecureMessage(ctx, "def"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after revoking: %v", err)
+	}
+
+	// Expired messages are not returned and are cleaned up.
+	m.ID, m.ExpiresAt = "old", time.Now().Add(-time.Second)
+	if err := s.CreateSecureMessage(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSecureMessage(ctx, "old"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired: %v", err)
+	}
+	if err := s.Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secure_messages`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("after cleanup: %d %v", n, err)
+	}
+}

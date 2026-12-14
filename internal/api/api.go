@@ -72,6 +72,8 @@ type API struct {
 	now  func() time.Time
 	// sessions limits how long web sessions last.
 	sessions store.SessionPolicy
+	// secureLimits throttles password attempts on secure messages.
+	secureLimits secureLimits
 
 	// streams counts open event streams per user, up to maxStreams each.
 	streamsMu  sync.Mutex
@@ -100,10 +102,11 @@ func New(st *store.Store, d *delivery.Deliverer, a *auth.Authenticator, hub *eve
 		opts.SessionLifetime = 30 * 24 * time.Hour
 	}
 	a2 := &API{st: st, d: d, auth: a, hub: hub, opts: opts, log: opts.Logger, mux: http.NewServeMux(), now: time.Now,
-		sessions:   store.SessionPolicy{Lifetime: opts.SessionLifetime, IdleTimeout: opts.SessionIdleTimeout},
-		streams:    map[int64]int{},
-		maxStreams: maxStreamsPerUser,
-		done:       make(chan struct{})}
+		sessions:     store.SessionPolicy{Lifetime: opts.SessionLifetime, IdleTimeout: opts.SessionIdleTimeout},
+		streams:      map[int64]int{},
+		maxStreams:   maxStreamsPerUser,
+		secureLimits: newSecureLimits(),
+		done:         make(chan struct{})}
 	a2.routes()
 	return a2
 }
@@ -460,6 +463,7 @@ func (a *API) routes() {
 	a.handleAdmin("GET /api/admin/audit", a.adminAudit)
 
 	a.calendarRoutes()
+	a.secureRoutes()
 
 	a.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such API endpoint")

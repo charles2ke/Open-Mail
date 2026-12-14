@@ -337,7 +337,34 @@ CREATE TABLE event_attendees (
 ALTER TABLE queue ADD COLUMN from_verified INTEGER NOT NULL DEFAULT 0;
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
+const schemaV5 = `
+-- Secure (encrypted) messages that recipients read on this server. id is
+-- the SHA-256 of the secret link token, which is not stored. Times are Unix
+-- seconds.
+CREATE TABLE secure_messages (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	sent_message_id INTEGER NOT NULL DEFAULT 0,
+	from_name TEXT NOT NULL DEFAULT '',
+	from_addr TEXT NOT NULL DEFAULT '',
+	subject TEXT NOT NULL DEFAULT '',
+	hint TEXT NOT NULL DEFAULT '',
+	kdf_time INTEGER NOT NULL,
+	kdf_memory INTEGER NOT NULL,
+	kdf_threads INTEGER NOT NULL,
+	salt BLOB NOT NULL,
+	nonce BLOB NOT NULL,
+	data BLOB NOT NULL,
+	failed_attempts INTEGER NOT NULL DEFAULT 0,
+	opened_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE INDEX secure_messages_sent ON secure_messages(user_id, sent_message_id);
+CREATE INDEX secure_messages_expires ON secure_messages(expires_at);
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
