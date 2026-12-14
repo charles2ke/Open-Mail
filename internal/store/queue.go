@@ -67,32 +67,39 @@ func (s *Store) Enqueue(ctx context.Context, e *QueueEntry, rcpts []string, notB
 		return 0, invalid("no recipients")
 	}
 	err := s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		var userID any
-		if e.UserID > 0 {
-			userID = e.UserID
-		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified, from_verified, secure)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified,
-			e.FromVerified, e.Secure)
-		if err != nil {
-			return err
-		}
-		e.ID, _ = res.LastInsertId()
-		seen := map[string]bool{}
-		for _, r := range rcpts {
-			r = email.NormalizeAddress(r)
-			if seen[r] {
-				continue
-			}
-			seen[r] = true
-			if _, err := tx.ExecContext(ctx, `INSERT INTO queue_rcpts(queue_id, rcpt, domain, next_attempt_at) VALUES (?, ?, ?, ?)`,
-				e.ID, r, email.DomainOf(r), notBefore.Unix()); err != nil {
-				return err
-			}
-		}
-		return nil
+		return enqueueTx(ctx, tx, e, rcpts, notBefore)
 	})
 	return e.ID, err
+}
+
+func enqueueTx(ctx context.Context, tx *sql.Tx, e *QueueEntry, rcpts []string, notBefore time.Time) error {
+	if len(rcpts) == 0 {
+		return invalid("no recipients")
+	}
+	var userID any
+	if e.UserID > 0 {
+		userID = e.UserID
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified, from_verified, secure)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified,
+		e.FromVerified, e.Secure)
+	if err != nil {
+		return err
+	}
+	e.ID, _ = res.LastInsertId()
+	seen := map[string]bool{}
+	for _, r := range rcpts {
+		r = email.NormalizeAddress(r)
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		if _, err := tx.ExecContext(ctx, `INSERT INTO queue_rcpts(queue_id, rcpt, domain, next_attempt_at) VALUES (?, ?, ?, ?)`,
+			e.ID, r, email.DomainOf(r), notBefore.Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const rcptCols = `id, queue_id, rcpt, domain, status, attempts, next_attempt_at, last_attempt_at, last_error`

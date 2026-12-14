@@ -110,6 +110,44 @@ func TestSecureMessageQuota(t *testing.T) {
 	if err := s.UpdateUser(ctx, u.ID, UserUpdate{QuotaBytes: &quota}); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("atomic send", func(t *testing.T) {
+		s := newTestStore(t)
+		ctx := context.Background()
+		u := newTestUser(t, s, "atomic@example.com")
+		sent := mustMailbox(t, s, u.ID, SpecialSent)
+		nm := NewMessage{UserID: u.ID, MailboxID: sent.ID,
+			Raw: rawMsg(u.Email, "bob@example.com", "secret", "atomic@example.com", "", "body")}
+		sm := &SecureMessage{ID: "duplicate", UserID: u.ID, ExpiresAt: time.Now().Add(time.Hour),
+			Sealed: securemail.Sealed{Salt: []byte("salt"), Nonce: []byte("nonce"), Data: []byte("data")}}
+		if err := s.CreateSecureMessage(ctx, sm); err != nil {
+			t.Fatal(err)
+		}
+		entry := &QueueEntry{UserID: u.ID, MailFrom: u.Email, Data: []byte("notice"), Secure: true}
+		if _, err := s.EnqueueSecureSend(ctx, nm, entry, []string{"bob@example.com"}, time.Now(), sm); !errors.Is(err, ErrConflict) {
+			t.Fatalf("duplicate secure message: %v", err)
+		}
+		var messages, queued int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE user_id = ?`, u.ID).Scan(&messages); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM queue WHERE user_id = ?`, u.ID).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if messages != 0 || queued != 0 {
+			t.Fatalf("partial send: %d messages, %d queued", messages, queued)
+		}
+		sm.ID = "new"
+		entry = &QueueEntry{UserID: u.ID, MailFrom: u.Email, Data: []byte("notice"), Secure: true}
+		m, err := s.EnqueueSecureSend(ctx, nm, entry, []string{"bob@example.com"}, time.Now(), sm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := s.GetSecureMessage(ctx, "new")
+		if err != nil || stored.SentMessageID != m.ID || entry.SentCopyID != m.ID {
+			t.Fatalf("association: %+v, %+v, %v", stored, entry, err)
+		}
+	})
 	m := &SecureMessage{ID: "quota", UserID: u.ID, ExpiresAt: time.Now().Add(time.Hour),
 		Sealed: securemail.Sealed{Salt: []byte("salt"), Nonce: []byte("nonce"), Data: []byte("data")}}
 	if err := s.CreateSecureMessage(ctx, m); err != nil {

@@ -114,25 +114,12 @@ func (a *API) sendSecure(ctx context.Context, r *http.Request, user *store.User,
 	expires := a.now().Add(req.Delay + time.Duration(opts.ExpiresDays)*24*time.Hour).UTC()
 	sm := &store.SecureMessage{ID: securemail.ID(token), UserID: user.ID, FromName: o.From.Name, FromAddr: o.From.Address,
 		Subject: o.Subject, Hint: opts.Hint, Sealed: *sealed, ExpiresAt: expires}
-	if err := a.st.CreateSecureMessage(ctx, sm); err != nil {
-		return nil, err
-	}
 	wire := *o
 	wire.Text, wire.HTML = secureNotice(o.From, a.secureURL(r, token), opts.Hint, expires)
 	wire.Attachments, wire.Calendar, wire.CalendarMethod = nil, nil, ""
 	wire.Headers = append([][2]string(nil), o.Headers...)
-	req.Message, req.Wire, req.Secure = o, &wire, true
-	res, err := a.d.Send(ctx, req)
-	if err != nil {
-		if err := a.st.DeleteSecureMessage(ctx, sm.ID); err != nil {
-			a.log.Warn("deleting unsent secure message failed", "err", err)
-		}
-		return nil, err
-	}
-	if err := a.st.SetSecureMessageSent(ctx, sm.ID, res.Sent.ID); err != nil {
-		a.log.Warn("recording secure message failed", "err", err)
-	}
-	return res, nil
+	req.Message, req.Wire, req.Secure, req.SecureMessage = o, &wire, true, sm
+	return a.d.Send(ctx, req)
 }
 
 // secureNotice returns the text and HTML of the notification recipients get
