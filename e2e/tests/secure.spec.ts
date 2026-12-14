@@ -95,3 +95,28 @@ test("sends a password-protected secure message that the recipient opens", async
   await expect(anon.getByRole("heading", { name: "Secure message unavailable" })).toBeVisible();
   await anonContext.close();
 });
+
+test("undoing a secure message reopens the draft in secure mode", async ({ page }) => {
+  const sender = await createUser("secure-undo", "Uma Undo");
+  await signIn(page, sender);
+  await page.getByRole("button", { name: "Compose" }).click();
+  const win = page.locator("section.compose-win");
+  const to = win.getByLabel("To", { exact: true });
+  await to.fill("someone@example.test");
+  await to.press("Enter");
+  await win.getByLabel("Subject", { exact: true }).fill("Undo secure");
+  await win.locator(".editor").click();
+  await page.keyboard.type("Not for plain email.");
+  await win.getByRole("button", { name: "Send as secure message" }).click();
+  await win.getByLabel("Secure message password").fill("blue whale 77");
+  await win.getByRole("button", { name: "Send", exact: true }).click();
+  await toast(page, "Message sent.").getByRole("button", { name: "Undo" }).click();
+  await expect(toast(page, "Sending undone.")).toBeVisible();
+
+  // The draft comes back with secure mode on, so it is not sent in the clear by mistake.
+  await expect(win.getByLabel("Subject", { exact: true })).toHaveValue("Undo secure");
+  await expect(win.getByRole("button", { name: "Send as secure message" })).toHaveAttribute("aria-pressed", "true");
+  await expect(win.getByLabel("Secure message password")).toHaveValue("");
+  await win.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(toast(page, "at least 8 characters")).toBeVisible();
+});

@@ -225,7 +225,14 @@ func TestSecureMessageUndo(t *testing.T) {
 	if st, err := e.st.SecureStatusForSent(ctx, alice.userID(), res.MessageID); err != nil || st == nil {
 		t.Fatalf("status before undo: %+v %v", st, err)
 	}
-	alice.must("POST", fmt.Sprintf("/api/outbox/%d/cancel", res.QueueID), nil, nil)
+	var cancel struct {
+		DraftID int64 `json:"draft_id"`
+		Secure  bool  `json:"secure"`
+	}
+	alice.must("POST", fmt.Sprintf("/api/outbox/%d/cancel", res.QueueID), nil, &cancel)
+	if cancel.DraftID == 0 || !cancel.Secure {
+		t.Fatalf("cancel = %+v, want a draft marked secure", cancel)
+	}
 	if st, err := e.st.SecureStatusForSent(ctx, alice.userID(), res.MessageID); err != nil || st != nil {
 		t.Fatalf("status after undo: %+v %v", st, err)
 	}

@@ -146,7 +146,7 @@ export const api = {
   secureInfo: (token: string) => get<SecureInfo>(`/api/secure/${encodeURIComponent(token)}`),
   openSecure: (token: string, password: string) =>
     post<SecureMessage>(`/api/secure/${encodeURIComponent(token)}/open`, { password }),
-  cancelSend: (queueId: number) => post<{ draft_id: number }>(`/api/outbox/${queueId}/cancel`),
+  cancelSend: (queueId: number) => post<{ draft_id: number; secure?: boolean }>(`/api/outbox/${queueId}/cancel`),
 
   contacts: (q = "", saved = false) =>
     get<Contact[]>(`/api/contacts?${new URLSearchParams({ q, ...(saved ? { saved: "1" } : {}) })}`),

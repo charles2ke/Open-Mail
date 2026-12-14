@@ -30,7 +30,8 @@ const minSecurePassword = 8;
 
 interface ComposerAPI {
   compose: (prefill?: Partial<ComposeState>) => void;
-  openDraft: (id: number) => Promise<void>;
+  /** secure reopens the draft with secure mode on, after a secure message was unsent. */
+  openDraft: (id: number, secure?: boolean) => Promise<void>;
   reply: (messageId: number, mode: ReplyMode) => Promise<void>;
 }
 
@@ -48,6 +49,7 @@ interface Win {
   body: string;
   quote: string;
   focusBody: boolean;
+  secure?: boolean;
   minimized: boolean;
   maximized: boolean;
 }
@@ -108,7 +110,7 @@ export function ComposerProvider({ children }: { children: ReactNode }) {
         const initial = { ...blank(), ...prefill };
         open({ initial, body: prefill.html || "<div><br></div>" + signature(), quote: "", focusBody: false });
       },
-      openDraft: async (id) => {
+      openDraft: async (id, secure) => {
         for (const [key, did] of draftIds.current) {
           if (did === id) {
             setWins((list) => list.map((w) => (w.key === key ? { ...w, minimized: false } : w)));
@@ -118,7 +120,7 @@ export function ComposerProvider({ children }: { children: ReactNode }) {
         try {
           const st = await api.draft(id);
           const { body, quote } = splitQuote(st.html || "");
-          open({ initial: st, body: body || "<div><br></div>", quote, focusBody: (st.to ?? []).length > 0 });
+          open({ initial: st, body: body || "<div><br></div>", quote, focusBody: (st.to ?? []).length > 0, secure });
         } catch (err) {
           toast.error(err);
         }
@@ -249,7 +251,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
   const [sending, setSending] = useState(false);
   // secure, when set, sends the message encrypted with a password. It is
   // never saved with the draft.
-  const [secure, setSecure] = useState<SecureOptions | null>(null);
+  const [secure, setSecure] = useState<SecureOptions | null>(win.secure ? { password: "", hint: "", expires_days: 7 } : null);
   const [dragging, setDragging] = useState(false);
 
   const editor = useRef<EditorHandle>(null);
@@ -386,7 +388,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       try {
         const r = await api.cancelSend(res.queue_id);
         toast.show({ message: res.scheduled ? "Scheduled send canceled." : "Sending undone." });
-        void composer.openDraft(r.draft_id);
+        void composer.openDraft(r.draft_id, r.secure);
       } catch (err) {
         toast.error(err instanceof ApiError && (err.status === 404 || err.status === 409) ? new Error("Too late: the message is already on its way.") : err);
       }
