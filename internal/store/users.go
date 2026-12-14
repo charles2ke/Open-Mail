@@ -495,7 +495,8 @@ func (s *Store) UserByEmail(ctx context.Context, addr string) (*User, error) {
 // ListUsers returns all users with their storage usage.
 func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+userCols+`,
-		(SELECT COALESCE(SUM(m.size), 0) FROM messages m WHERE m.user_id = u.id)
+		(SELECT COALESCE(SUM(m.size), 0) FROM messages m WHERE m.user_id = u.id) +
+		(SELECT COALESCE(SUM(length(data) + length(salt) + length(nonce)), 0) FROM secure_messages WHERE user_id = u.id)
 		FROM users u ORDER BY u.email`)
 	if err != nil {
 		return nil, err
@@ -736,10 +737,12 @@ func (s *Store) RecheckUser(ctx context.Context, u *User) error {
 	return nil
 }
 
-// UsedBytes returns the total size of a user's stored messages.
+// UsedBytes returns the total size of a user's stored messages and ciphertext.
 func (s *Store) UsedBytes(ctx context.Context, userID int64) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM messages WHERE user_id = ?`, userID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT
+		(SELECT COALESCE(SUM(size), 0) FROM messages WHERE user_id = ?) +
+		(SELECT COALESCE(SUM(length(data) + length(salt) + length(nonce)), 0) FROM secure_messages WHERE user_id = ?)`, userID, userID).Scan(&n)
 	return n, err
 }
 

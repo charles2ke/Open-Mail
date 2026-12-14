@@ -20,6 +20,7 @@ func TestSecureMessages(t *testing.T) {
 	if err := s.CreateSecureMessage(ctx, m); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := s.CreateSecureMessage(ctx, m); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate: %v", err)
 	}
@@ -98,5 +99,40 @@ func TestSecureMessages(t *testing.T) {
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secure_messages`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("after cleanup: %d %v", n, err)
+	}
+}
+
+func TestSecureMessageQuota(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "quota@example.com")
+	quota := int64(13)
+	if err := s.UpdateUser(ctx, u.ID, UserUpdate{QuotaBytes: &quota}); err != nil {
+		t.Fatal(err)
+	}
+	m := &SecureMessage{ID: "quota", UserID: u.ID, ExpiresAt: time.Now().Add(time.Hour),
+		Sealed: securemail.Sealed{Salt: []byte("salt"), Nonce: []byte("nonce"), Data: []byte("data")}}
+	if err := s.CreateSecureMessage(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := s.UsedBytes(ctx, u.ID); err != nil || used != quota {
+		t.Fatalf("used = %d, %v", used, err)
+	}
+	users, err := s.ListUsers(ctx)
+	if err != nil || len(users) != 1 || users[0].UsedBytes != quota {
+		t.Fatalf("users = %+v, %v", users, err)
+	}
+	m.ID = "over-quota"
+	if err := s.CreateSecureMessage(ctx, m); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("create over quota: %v", err)
+	}
+	if err := s.CheckQuota(ctx, &User{ID: u.ID, QuotaBytes: quota}, 1); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("check over quota: %v", err)
+	}
+	if err := s.DeleteSecureMessage(ctx, "quota"); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := s.UsedBytes(ctx, u.ID); err != nil || used != 0 {
+		t.Fatalf("used after deletion = %d, %v", used, err)
 	}
 }

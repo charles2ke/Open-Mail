@@ -41,6 +41,9 @@ func (s *Store) CreateSecureMessage(ctx context.Context, m *SecureMessage) error
 	}
 	p := m.Sealed.Params
 	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		if err := checkQuotaTx(ctx, tx, m.UserID, int64(len(m.Sealed.Data)+len(m.Sealed.Salt)+len(m.Sealed.Nonce))); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO secure_messages(id, user_id, sent_message_id, from_name, from_addr, subject, hint,
 			kdf_time, kdf_memory, kdf_threads, salt, nonce, data, created_at, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
