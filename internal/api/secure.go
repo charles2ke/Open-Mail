@@ -121,7 +121,7 @@ func (a *API) sendSecure(ctx context.Context, r *http.Request, user *store.User,
 	wire.Text, wire.HTML = secureNotice(o.From, a.secureURL(r, token), opts.Hint, expires)
 	wire.Attachments, wire.Calendar, wire.CalendarMethod = nil, nil, ""
 	wire.Headers = append([][2]string(nil), o.Headers...)
-	req.Message, req.Wire = o, &wire
+	req.Message, req.Wire, req.Secure = o, &wire, true
 	res, err := a.d.Send(ctx, req)
 	if err != nil {
 		if err := a.st.DeleteSecureMessage(ctx, sm.ID); err != nil {

@@ -225,6 +225,7 @@ func TestSecureMessageUndo(t *testing.T) {
 	if st, err := e.st.SecureStatusForSent(ctx, alice.userID(), res.MessageID); err != nil || st == nil {
 		t.Fatalf("status before undo: %+v %v", st, err)
 	}
+	alice.must("POST", fmt.Sprintf("/api/messages/%d/secure/revoke", res.MessageID), nil, nil)
 	var cancel struct {
 		DraftID int64 `json:"draft_id"`
 		Secure  bool  `json:"secure"`

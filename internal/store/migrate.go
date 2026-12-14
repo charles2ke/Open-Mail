@@ -364,7 +364,13 @@ CREATE INDEX secure_messages_sent ON secure_messages(user_id, sent_message_id);
 CREATE INDEX secure_messages_expires ON secure_messages(expires_at);
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
+const schemaV6 = `
+-- Preserve secure mode on queued messages even if the revocable message row
+-- is deleted before a queued send is cancelled.
+ALTER TABLE queue ADD COLUMN secure INTEGER NOT NULL DEFAULT 0;
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

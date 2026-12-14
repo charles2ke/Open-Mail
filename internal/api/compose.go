@@ -405,13 +405,13 @@ func (a *API) cancelSend(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	// secure tells the client that the message was a secure message, so
 	// that the draft is reopened with secure mode on and is not sent in
 	// the clear by mistake.
-	secure := false
+	secure := e.Secure
 	if e.SentCopyID > 0 {
 		n, err := a.st.RevokeSecureMessages(ctx, c.user.ID, e.SentCopyID)
 		if err != nil {
 			a.log.Warn("revoking secure message failed", "err", err)
 		}
-		secure = n > 0
+		secure = secure || n > 0
 	}
 	drafts, err := a.st.MailboxBySpecial(ctx, c.user.ID, store.SpecialDrafts)
 	if err != nil {

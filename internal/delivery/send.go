@@ -29,6 +29,7 @@ type SendRequest struct {
 	// Delay holds the message in the queue so the user can undo the send.
 	Delay     time.Duration
 	Scheduled bool
+	Secure    bool
 }
 
 // SendResult describes a queued message.
@@ -93,7 +94,7 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	sendAt := d.now().Add(req.Delay)
 	qid, err := d.st.Enqueue(ctx, &store.QueueEntry{
 		UserID: u.ID, MailFrom: email.NormalizeAddress(o.From.Address), MessageID: o.MessageID,
-		Subject: o.Subject, SentCopyID: sent.ID, Data: wireRaw, Scheduled: req.Scheduled,
+		Subject: o.Subject, SentCopyID: sent.ID, Data: wireRaw, Scheduled: req.Scheduled, Secure: req.Secure,
 	}, rcpts, sendAt)
 	if err != nil {
 		_, _ = d.st.DeleteByID(ctx, u.ID, []int64{sent.ID})
