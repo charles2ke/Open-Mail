@@ -96,7 +96,7 @@ test("sends a password-protected secure message that the recipient opens", async
   await anonContext.close();
 });
 
-test("undoing a secure message reopens the draft in secure mode", async ({ page }) => {
+test("undoing a secure message reopens the draft in secure mode", async ({ page }, testInfo) => {
   const sender = await createUser("secure-undo", "Uma Undo");
   await signIn(page, sender);
   await page.getByRole("button", { name: "Compose" }).click();
@@ -117,6 +117,13 @@ test("undoing a secure message reopens the draft in secure mode", async ({ page 
   await expect(win.getByLabel("Subject", { exact: true })).toHaveValue("Undo secure");
   await expect(win.getByRole("button", { name: "Send as secure message" })).toHaveAttribute("aria-pressed", "true");
   await expect(win.getByLabel("Secure message password")).toHaveValue("");
+  await win.getByRole("button", { name: "Save & close" }).click();
+  await page.reload();
+  await sidebar(page).getByRole("link", { name: "Drafts" }).click();
+  await row(page, "Undo secure").locator(".row-subject").click();
+  await expect(win.getByRole("button", { name: "Send as secure message" })).toHaveAttribute("aria-pressed", "true");
+  await expect(win.getByLabel("Secure message password")).toHaveValue("");
+  await snap(page, testInfo, "35-secure-reopened-draft");
   await win.getByRole("button", { name: "Send", exact: true }).click();
   await expect(toast(page, "at least 8 characters")).toBeVisible();
 });

@@ -259,6 +259,7 @@ export interface ComposeState {
   in_reply_to_id?: number;
   forward_of_id?: number;
   schedule_at?: string;
+  secure_draft?: boolean;
   secure?: SecureOptions;
 }
 

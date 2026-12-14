@@ -234,6 +234,20 @@ func TestSecureMessageUndo(t *testing.T) {
 	if cancel.DraftID == 0 || !cancel.Secure {
 		t.Fatalf("cancel = %+v, want a draft marked secure", cancel)
 	}
+	var draft composeState
+	alice.must("GET", fmt.Sprintf("/api/drafts/%d", cancel.DraftID), nil, &draft)
+	if !draft.SecureDraft || draft.Secure != nil {
+		t.Fatalf("recovered draft: %+v", draft)
+	}
+	var saved struct {
+		DraftID int64 `json:"draft_id"`
+	}
+	alice.must("POST", "/api/drafts", draft, &saved)
+	var reopened composeState
+	alice.must("GET", fmt.Sprintf("/api/drafts/%d", saved.DraftID), nil, &reopened)
+	if !reopened.SecureDraft || reopened.Secure != nil {
+		t.Fatalf("reopened draft: %+v", reopened)
+	}
 	if st, err := e.st.SecureStatusForSent(ctx, alice.userID(), res.MessageID); err != nil || st != nil {
 		t.Fatalf("status after undo: %+v %v", st, err)
 	}

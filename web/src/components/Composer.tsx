@@ -249,9 +249,10 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
   const [formatting, setFormatting] = useState(false);
   const [status, setStatus] = useState<"" | "saving" | "saved" | "error">("");
   const [sending, setSending] = useState(false);
-  // secure, when set, sends the message encrypted with a password. It is
-  // never saved with the draft.
-  const [secure, setSecure] = useState<SecureOptions | null>(win.secure ? { password: "", hint: "", expires_days: 7 } : null);
+  // Only the secure-mode marker is saved with the draft, never the password.
+  const [secure, setSecure] = useState<SecureOptions | null>(win.secure || init.secure_draft ? { password: "", hint: "", expires_days: 7 } : null);
+  const secureRef = useRef(secure);
+  secureRef.current = secure;
   const [dragging, setDragging] = useState(false);
 
   const editor = useRef<EditorHandle>(null);
@@ -293,6 +294,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       })),
       in_reply_to_id: init.in_reply_to_id,
       forward_of_id: init.forward_of_id,
+      secure_draft: !!secureRef.current,
     };
     return { state, attKeys: ready.map((a) => a.key) };
   };
@@ -780,7 +782,12 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
               aria-pressed={!!secure}
               aria-label="Send as secure message"
               title={secure ? "Secure message: on" : "Send as secure message (password-protected)"}
-              onClick={() => setSecure(secure ? null : { password: "", hint: "", expires_days: 7 })}
+              onClick={() => {
+                const next = secure ? null : { password: "", hint: "", expires_days: 7 };
+                secureRef.current = next;
+                setSecure(next);
+                markChanged();
+              }}
             >
               <Lock size={20} />
             </button>

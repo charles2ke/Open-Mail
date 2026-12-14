@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxRecipients = 100
-	maxScheduleAt = 366 * 24 * time.Hour
+	maxRecipients   = 100
+	maxScheduleAt   = 366 * 24 * time.Hour
+	secureDraftFlag = "$TitoMailSecureDraft"
 )
 
 func htmlEscape(s string) string { return html.EscapeString(s) }
@@ -51,7 +52,8 @@ type composeState struct {
 	ForwardOfID int64           `json:"forward_of_id,omitempty"`
 	ScheduleAt  *time.Time      `json:"schedule_at,omitempty"`
 	// Secure sends the message encrypted with a password; see secure.go.
-	Secure *secureOptions `json:"secure,omitempty"`
+	Secure      *secureOptions `json:"secure,omitempty"`
+	SecureDraft bool           `json:"secure_draft,omitempty"`
 }
 
 func newComposeState() *composeState {
@@ -228,6 +230,12 @@ func (a *API) getDraft(w http.ResponseWriter, r *http.Request, c *reqCtx) error 
 	p := email.Parse(raw)
 	cs := newComposeState()
 	cs.DraftID = m.ID
+	for _, keyword := range m.Keywords {
+		if strings.EqualFold(keyword, secureDraftFlag) {
+			cs.SecureDraft = true
+			break
+		}
+	}
 	cs.From = p.PrimaryFrom().Address
 	cs.To, cs.Cc, cs.Bcc = nonNil(p.To), nonNil(p.Cc), nonNil(p.Bcc)
 	cs.Subject = p.Subject
@@ -278,7 +286,11 @@ func (a *API) saveDraft(w http.ResponseWriter, r *http.Request, c *reqCtx) error
 	if err != nil {
 		return err
 	}
-	nm := store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: []string{store.FlagDraft, store.FlagSeen}}
+	flags := []string{store.FlagDraft, store.FlagSeen}
+	if cs.SecureDraft {
+		flags = append(flags, secureDraftFlag)
+	}
+	nm := store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: flags}
 	var m *store.Message
 	if cs.DraftID > 0 {
 		if old, err := a.st.GetMessage(ctx, c.user.ID, cs.DraftID); err == nil && old.Draft {
@@ -417,8 +429,11 @@ func (a *API) cancelSend(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	if err != nil {
 		return err
 	}
-	m, err := a.st.InsertMessage(ctx, store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw,
-		Flags: []string{store.FlagDraft, store.FlagSeen}})
+	flags := []string{store.FlagDraft, store.FlagSeen}
+	if secure {
+		flags = append(flags, secureDraftFlag)
+	}
+	m, err := a.st.InsertMessage(ctx, store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: flags})
 	if err != nil {
 		return err
 	}
