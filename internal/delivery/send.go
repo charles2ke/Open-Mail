@@ -16,6 +16,10 @@ var ErrNoRecipients = errors.New("add at least one recipient")
 type SendRequest struct {
 	User    *store.User
 	Message *email.Outgoing
+	// Wire, if set, is sent to the recipients instead of Message, which is
+	// then only kept in the Sent folder (used for secure messages). It
+	// should have the same Message-ID and recipients as Message.
+	Wire *email.Outgoing
 	// DraftID is the draft being sent; it is deleted afterwards.
 	DraftID int64
 	// ReplyToID is the message being answered; it gets the \Answered flag.
@@ -23,8 +27,10 @@ type SendRequest struct {
 	// ForwardOfID is the message being forwarded; it gets $Forwarded.
 	ForwardOfID int64
 	// Delay holds the message in the queue so the user can undo the send.
-	Delay     time.Duration
-	Scheduled bool
+	Delay         time.Duration
+	Scheduled     bool
+	Secure        bool
+	SecureMessage *store.SecureMessage
 }
 
 // SendResult describes a queued message.
@@ -70,7 +76,11 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	if err != nil {
 		return nil, err
 	}
-	wireRaw, err := o.Build(false)
+	wire := o
+	if req.Wire != nil {
+		wire = req.Wire
+	}
+	wireRaw, err := wire.Build(false)
 	if err != nil {
 		return nil, err
 	}
@@ -78,17 +88,29 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	if err != nil {
 		return nil, err
 	}
-	sent, err := d.st.InsertMessageWithQuota(ctx, store.NewMessage{UserID: u.ID, MailboxID: sentBox.ID, Raw: sentRaw, Flags: []string{store.FlagSeen}})
-	if err != nil {
-		return nil, err
-	}
 	sendAt := d.now().Add(req.Delay)
-	qid, err := d.st.Enqueue(ctx, &store.QueueEntry{
+	nm := store.NewMessage{UserID: u.ID, MailboxID: sentBox.ID, Raw: sentRaw, Flags: []string{store.FlagSeen}}
+	entry := &store.QueueEntry{
 		UserID: u.ID, MailFrom: email.NormalizeAddress(o.From.Address), MessageID: o.MessageID,
-		Subject: o.Subject, SentCopyID: sent.ID, Data: wireRaw, Scheduled: req.Scheduled,
-	}, rcpts, sendAt)
+		Subject: o.Subject, Data: wireRaw, Scheduled: req.Scheduled, Secure: req.Secure,
+	}
+	var sent *store.Message
+	var qid int64
+	if req.SecureMessage != nil {
+		sent, err = d.st.EnqueueSecureSend(ctx, nm, entry, rcpts, sendAt, req.SecureMessage)
+		qid = entry.ID
+	} else {
+		sent, err = d.st.InsertMessageWithQuota(ctx, nm)
+		if err != nil {
+			return nil, err
+		}
+		entry.SentCopyID = sent.ID
+		qid, err = d.st.Enqueue(ctx, entry, rcpts, sendAt)
+		if err != nil {
+			_, _ = d.st.DeleteByID(ctx, u.ID, []int64{sent.ID})
+		}
+	}
 	if err != nil {
-		_, _ = d.st.DeleteByID(ctx, u.ID, []int64{sent.ID})
 		return nil, err
 	}
 	if req.DraftID > 0 {

@@ -11,12 +11,12 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Maximize2, Minimize2, Minus, Paperclip, Trash2, Type, X } from "lucide-react";
+import { ChevronDown, Lock, Maximize2, Minimize2, Minus, Paperclip, Trash2, Type, X } from "lucide-react";
 import { api, ApiError, errorMessage, refURL, uploadFile } from "../api";
 import { keys } from "../queries";
 import { navigate } from "../router";
 import { useSession } from "../session";
-import type { Address, AttachmentRef, ComposeState, SendResult } from "../types";
+import type { Address, AttachmentRef, ComposeState, SecureOptions, SendResult } from "../types";
 import { formatBytes, fullDate, isValidEmail, toLocalInput } from "../util";
 import { useDialogs } from "./Dialog";
 import { Editor, type EditorHandle } from "./Editor";
@@ -26,9 +26,12 @@ import { useToast } from "./Toasts";
 
 type ReplyMode = "reply" | "reply_all" | "forward";
 
+const minSecurePassword = 8;
+
 interface ComposerAPI {
   compose: (prefill?: Partial<ComposeState>) => void;
-  openDraft: (id: number) => Promise<void>;
+  /** secure reopens the draft with secure mode on, after a secure message was unsent. */
+  openDraft: (id: number, secure?: boolean) => Promise<void>;
   reply: (messageId: number, mode: ReplyMode) => Promise<void>;
 }
 
@@ -46,6 +49,7 @@ interface Win {
   body: string;
   quote: string;
   focusBody: boolean;
+  secure?: boolean;
   minimized: boolean;
   maximized: boolean;
 }
@@ -106,7 +110,7 @@ export function ComposerProvider({ children }: { children: ReactNode }) {
         const initial = { ...blank(), ...prefill };
         open({ initial, body: prefill.html || "<div><br></div>" + signature(), quote: "", focusBody: false });
       },
-      openDraft: async (id) => {
+      openDraft: async (id, secure) => {
         for (const [key, did] of draftIds.current) {
           if (did === id) {
             setWins((list) => list.map((w) => (w.key === key ? { ...w, minimized: false } : w)));
@@ -116,7 +120,7 @@ export function ComposerProvider({ children }: { children: ReactNode }) {
         try {
           const st = await api.draft(id);
           const { body, quote } = splitQuote(st.html || "");
-          open({ initial: st, body: body || "<div><br></div>", quote, focusBody: (st.to ?? []).length > 0 });
+          open({ initial: st, body: body || "<div><br></div>", quote, focusBody: (st.to ?? []).length > 0, secure });
         } catch (err) {
           toast.error(err);
         }
@@ -245,6 +249,10 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
   const [formatting, setFormatting] = useState(false);
   const [status, setStatus] = useState<"" | "saving" | "saved" | "error">("");
   const [sending, setSending] = useState(false);
+  // Only the secure-mode marker is saved with the draft, never the password.
+  const [secure, setSecure] = useState<SecureOptions | null>(win.secure || init.secure_draft ? { password: "", hint: "", expires_days: 7 } : null);
+  const secureRef = useRef(secure);
+  secureRef.current = secure;
   const [dragging, setDragging] = useState(false);
 
   const editor = useRef<EditorHandle>(null);
@@ -286,6 +294,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       })),
       in_reply_to_id: init.in_reply_to_id,
       forward_of_id: init.forward_of_id,
+      secure_draft: !!secureRef.current,
     };
     return { state, attKeys: ready.map((a) => a.key) };
   };
@@ -381,7 +390,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       try {
         const r = await api.cancelSend(res.queue_id);
         toast.show({ message: res.scheduled ? "Scheduled send canceled." : "Sending undone." });
-        void composer.openDraft(r.draft_id);
+        void composer.openDraft(r.draft_id, r.secure);
       } catch (err) {
         toast.error(err instanceof ApiError && (err.status === 404 || err.status === 409) ? new Error("Too late: the message is already on its way.") : err);
       }
@@ -430,6 +439,16 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
       toast.error(new Error("Remove the attachments that failed to upload."));
       return;
     }
+    if (secure) {
+      if (secure.password.length < minSecurePassword) {
+        toast.error(new Error(`The password for the secure message must have at least ${minSecurePassword} characters.`));
+        return;
+      }
+      if (secure.hint && secure.hint.toLowerCase().includes(secure.password.toLowerCase())) {
+        toast.error(new Error("The password hint must not contain the password."));
+        return;
+      }
+    }
     const text = new DOMParser().parseFromString(editor.current?.html() ?? "", "text/html").body.textContent?.trim();
     if (!f.subject.trim() && !text && attsRef.current.length === 0) {
       const ok = await dialogs.confirm({ title: "Send an empty message?", message: "This message has no subject or text.", confirmLabel: "Send" });
@@ -440,6 +459,7 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
     await chain.current.catch(() => {});
     const { state } = snapshot();
     if (scheduleAt) state.schedule_at = scheduleAt.toISOString();
+    if (secure) state.secure = secure;
     try {
       const res = await api.send(state);
       closed.current = true;
@@ -684,6 +704,40 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
               </ul>
             )}
           </Editor>
+          {secure && (
+            <div className="compose-secure" role="group" aria-label="Secure message">
+              <p className="compose-secure-note">
+                <Lock size={14} aria-hidden="true" /> Recipients get a link and read the message on this server with the password. Share
+                the password with them some other way, not by email.
+              </p>
+              <div className="compose-secure-fields">
+                <input
+                  type="password"
+                  placeholder="Password (8+ characters)"
+                  aria-label="Secure message password"
+                  autoComplete="new-password"
+                  value={secure.password}
+                  onChange={(e) => setSecure({ ...secure, password: e.target.value })}
+                />
+                <input
+                  placeholder="Password hint (optional)"
+                  aria-label="Password hint"
+                  maxLength={200}
+                  value={secure.hint}
+                  onChange={(e) => setSecure({ ...secure, hint: e.target.value })}
+                />
+                <select
+                  aria-label="Expires after"
+                  value={secure.expires_days}
+                  onChange={(e) => setSecure({ ...secure, expires_days: Number(e.target.value) })}
+                >
+                  <option value={1}>Expires in 1 day</option>
+                  <option value={7}>Expires in 1 week</option>
+                  <option value={30}>Expires in 30 days</option>
+                </select>
+              </div>
+            </div>
+          )}
           <footer className="compose-foot">
             <div className="send-group">
               <button className="btn primary send" disabled={sending} onClick={() => void send()} title="Send (Ctrl+Enter)">
@@ -721,6 +775,21 @@ function ComposeWindow({ win, onClose, onMinimize, onMaximize, onDraftId }: Wind
             </button>
             <button type="button" className="icon-btn" aria-label="Attach files" title="Attach files" onClick={() => fileInput.current?.click()}>
               <Paperclip size={20} />
+            </button>
+            <button
+              type="button"
+              className={"icon-btn" + (secure ? " on" : "")}
+              aria-pressed={!!secure}
+              aria-label="Send as secure message"
+              title={secure ? "Secure message: on" : "Send as secure message (password-protected)"}
+              onClick={() => {
+                const next = secure ? null : { password: "", hint: "", expires_days: 7 };
+                secureRef.current = next;
+                setSecure(next);
+                markChanged();
+              }}
+            >
+              <Lock size={20} />
             </button>
             <input
               ref={fileInput}

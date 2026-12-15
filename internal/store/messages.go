@@ -372,7 +372,8 @@ func (s *Store) insertMessage(ctx context.Context, nm NewMessage, checkQuota boo
 func checkQuotaTx(ctx context.Context, tx *sql.Tx, userID, n int64) error {
 	var quota, used int64
 	err := tx.QueryRowContext(ctx, `SELECT quota_bytes,
-		(SELECT COALESCE(SUM(size), 0) FROM messages WHERE user_id = users.id)
+		(SELECT COALESCE(SUM(size), 0) FROM messages WHERE user_id = users.id) +
+		(SELECT COALESCE(SUM(length(data) + length(salt) + length(nonce)), 0) FROM secure_messages WHERE user_id = users.id)
 		FROM users WHERE id = ?`, userID).Scan(&quota, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound

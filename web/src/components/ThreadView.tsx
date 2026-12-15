@@ -18,6 +18,7 @@ import {
   FileVideo,
   Forward,
   ImageOff,
+  Lock,
   OctagonAlert,
   Paperclip,
   Reply,
@@ -558,6 +559,23 @@ function ExpandedMessage({ m, isOnly, laterIds, onCollapse, onGone }: ExpandedPr
       toast.error(err);
     }
   };
+  const revokeSecure = async () => {
+    const ok = await dialogs.confirm({
+      title: "Revoke the secure message?",
+      message: "The link in the recipients' email will stop working. Your copy in Sent is kept.",
+      confirmLabel: "Revoke",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.revokeSecure(m.id);
+      void qc.invalidateQueries({ queryKey: keys.message });
+      toast.show({ message: "Secure message revoked." });
+    } catch (err) {
+      toast.error(err);
+    }
+  };
+
   const unsubscribe = async () => {
     const url = v?.unsubscribe;
     if (!url) return;
@@ -715,6 +733,18 @@ function ExpandedMessage({ m, isOnly, laterIds, onCollapse, onGone }: ExpandedPr
         </Banner>
       )}
 
+      {v?.secure && (
+        <Banner tone="info" icon={<Lock size={20} />}>
+          <p>
+            <strong>Sent as a secure message.</strong>{" "}
+            {v.secure.opened_at ? `Opened ${fullDate(v.secure.opened_at)}.` : "Not opened yet."} The link expires{" "}
+            {fullDate(v.secure.expires_at)}.
+          </p>
+          <button className="btn small" onClick={() => void revokeSecure()}>
+            Revoke
+          </button>
+        </Banner>
+      )}
       {v?.invite && (
         <InviteCard
           messageId={m.id}

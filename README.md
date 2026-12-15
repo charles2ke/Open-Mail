@@ -22,7 +22,15 @@ Project page: <https://charles2ke.github.io/TitoMail/>
   - attachments and address autocomplete;
   - drafts saved automatically;
   - undo send and scheduled send;
-  - signatures.
+  - signatures;
+  - secure messages (see below).
+- Secure, encrypted messages. Turn on the lock in the composer and choose a
+  password, an optional hint and how long the message stays available (1
+  day, 1 week or 30 days). Recipients, on any email provider, get an email
+  with a link instead of the message. They open the link and enter the
+  password, which you give them some other way, to read the message and
+  download its attachments, without an account. The message is shown as
+  opened in your Sent folder, and you can revoke the link at any time.
 - Filters that label, star, archive, mark as read, move or delete incoming
   mail. A vacation responder and contacts are also included.
 - Live updates and desktop notifications for new mail.
@@ -483,6 +491,12 @@ they are obtained again.
   that nobody can change a meeting by pretending to be its organizer or a
   guest. Those delivered to Spam or Trash are never applied. An invitation
   that wasn't applied can still be added from its message, except in Spam.
+- Secure messages are encrypted with AES-256-GCM. The key is derived from
+  the password with Argon2id and from the link's random 256-bit token,
+  which is only in the recipients' email. The server stores neither the
+  password nor the token, only a hash of the token. Wrong passwords are
+  throttled by client network and by message, and a message is deleted
+  after 10 wrong passwords. Expired messages are deleted.
 - A calendar's secret address is a random 32-character token. It stops
   working when it is reset or turned off, or when the account is
   disabled.
@@ -591,6 +605,11 @@ Reports and fixes are welcome.
   - holiday calendars have the main nationwide holidays, not those of
     states, provinces or regions, nor holidays that follow a lunar calendar
     (such as Eid).
+- Secure messages are not end-to-end encrypted: the server decrypts them
+  when the right password is entered, and your copy in Sent is not
+  encrypted. The subject and the recipients are visible in the
+  notification email, and replies by email are not encrypted. There is no
+  OpenPGP or S/MIME support.
 - It runs on a single server with SQLite. It is meant for individuals,
   families and small organizations.
 - Deliverability to large providers depends on your IP address's

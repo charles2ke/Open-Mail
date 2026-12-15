@@ -5350,3 +5350,115 @@ h3.cal-settings-name {
     animation: none;
   }
 }
+
+/* ---------- Secure messages ---------- */
+
+.compose-secure {
+  flex: none;
+  margin: 0 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--hover);
+}
+
+.compose-secure-note {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin: 0 0 8px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.compose-secure-note svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.compose-secure-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.compose-secure-fields input,
+.compose-secure-fields select {
+  flex: 1 1 140px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.secure-subject {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+  font-weight: 500;
+}
+
+.secure-page {
+  height: 100%;
+  overflow: auto;
+  padding: 24px;
+}
+
+.secure-message {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 24px 32px;
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+.secure-message h1 {
+  margin: 8px 0 12px;
+  font-size: 24px;
+  font-weight: 400;
+}
+
+.secure-badge {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--hover);
+  font-size: 12px;
+}
+
+.secure-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.secure-meta dt {
+  color: var(--text-2);
+}
+
+.secure-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.secure-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.secure-atts .btn {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}

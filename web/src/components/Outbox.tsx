@@ -21,7 +21,7 @@ export function Outbox() {
     try {
       const r = await api.cancelSend(e.id);
       toast.show({ message: "Sending canceled. The message was moved to Drafts." });
-      void composer.openDraft(r.draft_id);
+      void composer.openDraft(r.draft_id, r.secure);
     } catch (err) {
       toast.error(err);
     }

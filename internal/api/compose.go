@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxRecipients = 100
-	maxScheduleAt = 366 * 24 * time.Hour
+	maxRecipients   = 100
+	maxScheduleAt   = 366 * 24 * time.Hour
+	secureDraftFlag = "$TitoMailSecureDraft"
 )
 
 func htmlEscape(s string) string { return html.EscapeString(s) }
@@ -50,6 +51,9 @@ type composeState struct {
 	InReplyToID int64           `json:"in_reply_to_id,omitempty"`
 	ForwardOfID int64           `json:"forward_of_id,omitempty"`
 	ScheduleAt  *time.Time      `json:"schedule_at,omitempty"`
+	// Secure sends the message encrypted with a password; see secure.go.
+	Secure      *secureOptions `json:"secure,omitempty"`
+	SecureDraft bool           `json:"secure_draft,omitempty"`
 }
 
 func newComposeState() *composeState {
@@ -226,6 +230,12 @@ func (a *API) getDraft(w http.ResponseWriter, r *http.Request, c *reqCtx) error 
 	p := email.Parse(raw)
 	cs := newComposeState()
 	cs.DraftID = m.ID
+	for _, keyword := range m.Keywords {
+		if strings.EqualFold(keyword, secureDraftFlag) {
+			cs.SecureDraft = true
+			break
+		}
+	}
 	cs.From = p.PrimaryFrom().Address
 	cs.To, cs.Cc, cs.Bcc = nonNil(p.To), nonNil(p.Cc), nonNil(p.Bcc)
 	cs.Subject = p.Subject
@@ -276,7 +286,11 @@ func (a *API) saveDraft(w http.ResponseWriter, r *http.Request, c *reqCtx) error
 	if err != nil {
 		return err
 	}
-	nm := store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: []string{store.FlagDraft, store.FlagSeen}}
+	flags := []string{store.FlagDraft, store.FlagSeen}
+	if cs.SecureDraft {
+		flags = append(flags, secureDraftFlag)
+	}
+	nm := store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: flags}
 	var m *store.Message
 	if cs.DraftID > 0 {
 		if old, err := a.st.GetMessage(ctx, c.user.ID, cs.DraftID); err == nil && old.Draft {
@@ -316,6 +330,11 @@ func (a *API) send(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 	if len(o.To)+len(o.Cc)+len(o.Bcc) == 0 {
 		return delivery.ErrNoRecipients
 	}
+	if cs.Secure != nil {
+		if err := cs.Secure.validate(); err != nil {
+			return err
+		}
+	}
 	delay := time.Duration(c.user.Settings.UndoSendSeconds) * time.Second
 	scheduled := false
 	if cs.ScheduleAt != nil {
@@ -336,8 +355,14 @@ func (a *API) send(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
 			draftID = m.ID
 		}
 	}
-	res, err := a.d.Send(ctx, delivery.SendRequest{User: c.user, Message: o, DraftID: draftID,
-		ReplyToID: cs.InReplyToID, ForwardOfID: cs.ForwardOfID, Delay: delay, Scheduled: scheduled})
+	req := delivery.SendRequest{User: c.user, Message: o, DraftID: draftID,
+		ReplyToID: cs.InReplyToID, ForwardOfID: cs.ForwardOfID, Delay: delay, Scheduled: scheduled}
+	var res *delivery.SendResult
+	if cs.Secure != nil {
+		res, err = a.sendSecure(ctx, r, c.user, o, cs.Secure, req)
+	} else {
+		res, err = a.d.Send(ctx, req)
+	}
 	if err != nil {
 		return err
 	}
@@ -389,16 +414,30 @@ func (a *API) cancelSend(w http.ResponseWriter, r *http.Request, c *reqCtx) erro
 	if _, err := a.st.CancelQueued(ctx, c.user.ID, id); err != nil {
 		return err
 	}
+	// secure tells the client that the message was a secure message, so
+	// that the draft is reopened with secure mode on and is not sent in
+	// the clear by mistake.
+	secure := e.Secure
+	if e.SentCopyID > 0 {
+		n, err := a.st.RevokeSecureMessages(ctx, c.user.ID, e.SentCopyID)
+		if err != nil {
+			a.log.Warn("revoking secure message failed", "err", err)
+		}
+		secure = secure || n > 0
+	}
 	drafts, err := a.st.MailboxBySpecial(ctx, c.user.ID, store.SpecialDrafts)
 	if err != nil {
 		return err
 	}
-	m, err := a.st.InsertMessage(ctx, store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw,
-		Flags: []string{store.FlagDraft, store.FlagSeen}})
+	flags := []string{store.FlagDraft, store.FlagSeen}
+	if secure {
+		flags = append(flags, secureDraftFlag)
+	}
+	m, err := a.st.InsertMessage(ctx, store.NewMessage{UserID: c.user.ID, MailboxID: drafts.ID, Raw: raw, Flags: flags})
 	if err != nil {
 		return err
 	}
-	return ok(w, map[string]any{"draft_id": m.ID})
+	return ok(w, map[string]any{"draft_id": m.ID, "secure": secure})
 }
 
 // --- Reply and forward templates ---

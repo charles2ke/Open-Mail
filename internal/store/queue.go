@@ -27,6 +27,7 @@ type QueueEntry struct {
 	MessageID  string `json:"message_id"`
 	Subject    string `json:"subject"`
 	SentCopyID int64  `json:"sent_copy_id"`
+	Secure     bool   `json:"-"`
 	Scheduled  bool   `json:"scheduled"`
 	// Spam, SenderVerified and FromVerified are the verdict of the inbound
 	// checks for mail from the internet whose local delivery is retried.
@@ -66,32 +67,39 @@ func (s *Store) Enqueue(ctx context.Context, e *QueueEntry, rcpts []string, notB
 		return 0, invalid("no recipients")
 	}
 	err := s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		var userID any
-		if e.UserID > 0 {
-			userID = e.UserID
-		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified, from_verified)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified,
-			e.FromVerified)
-		if err != nil {
-			return err
-		}
-		e.ID, _ = res.LastInsertId()
-		seen := map[string]bool{}
-		for _, r := range rcpts {
-			r = email.NormalizeAddress(r)
-			if seen[r] {
-				continue
-			}
-			seen[r] = true
-			if _, err := tx.ExecContext(ctx, `INSERT INTO queue_rcpts(queue_id, rcpt, domain, next_attempt_at) VALUES (?, ?, ?, ?)`,
-				e.ID, r, email.DomainOf(r), notBefore.Unix()); err != nil {
-				return err
-			}
-		}
-		return nil
+		return enqueueTx(ctx, tx, e, rcpts, notBefore)
 	})
 	return e.ID, err
+}
+
+func enqueueTx(ctx context.Context, tx *sql.Tx, e *QueueEntry, rcpts []string, notBefore time.Time) error {
+	if len(rcpts) == 0 {
+		return invalid("no recipients")
+	}
+	var userID any
+	if e.UserID > 0 {
+		userID = e.UserID
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO queue(user_id, mail_from, message_id, subject, sent_copy_id, data, created_at, scheduled, spam, sender_verified, from_verified, secure)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userID, e.MailFrom, e.MessageID, e.Subject, e.SentCopyID, e.Data, nowUnix(), e.Scheduled, e.Spam, e.SenderVerified,
+		e.FromVerified, e.Secure)
+	if err != nil {
+		return err
+	}
+	e.ID, _ = res.LastInsertId()
+	seen := map[string]bool{}
+	for _, r := range rcpts {
+		r = email.NormalizeAddress(r)
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		if _, err := tx.ExecContext(ctx, `INSERT INTO queue_rcpts(queue_id, rcpt, domain, next_attempt_at) VALUES (?, ?, ?, ?)`,
+			e.ID, r, email.DomainOf(r), notBefore.Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const rcptCols = `id, queue_id, rcpt, domain, status, attempts, next_attempt_at, last_attempt_at, last_error`
@@ -114,9 +122,9 @@ func getQueueEntryTx(ctx context.Context, q queryer, id int64, withData bool) (*
 	if withData {
 		dataCol = "data"
 	}
-	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled, spam, sender_verified, from_verified
+	err := q.QueryRowContext(ctx, `SELECT id, user_id, mail_from, message_id, subject, sent_copy_id, length(data), `+dataCol+`, created_at, scheduled, spam, sender_verified, from_verified, secure
 		FROM queue WHERE id = ?`, id).Scan(&e.ID, &userID, &e.MailFrom, &e.MessageID, &e.Subject, &e.SentCopyID, &e.Size, &e.Data, &created, &e.Scheduled,
-		&e.Spam, &e.SenderVerified, &e.FromVerified)
+		&e.Spam, &e.SenderVerified, &e.FromVerified, &e.Secure)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {

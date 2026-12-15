@@ -519,7 +519,8 @@ func (s *Store) DeleteUploads(ctx context.Context, userID int64, ids []string) e
 	})
 }
 
-// Cleanup removes expired sessions, stale uploads and old vacation records.
+// Cleanup removes expired sessions, stale uploads, old vacation records and
+// expired secure messages.
 func (s *Store) Cleanup(ctx context.Context) error {
 	now := time.Now()
 	return s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
@@ -527,6 +528,9 @@ func (s *Store) Cleanup(ctx context.Context) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM uploads WHERE created_at < ?`, now.Add(-48*time.Hour).Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM secure_messages WHERE expires_at <= ?`, now.Unix()); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM vacation_log WHERE sent_at < ?`, now.Add(-30*24*time.Hour).Unix())
