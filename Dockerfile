@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build the web interface.
-FROM node:24-slim AS web
+FROM node:26-slim AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
