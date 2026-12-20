@@ -9,7 +9,7 @@ COPY web/ ./
 RUN npm run build
 
 # Build a static server binary with the web interface embedded.
-FROM golang:1.26 AS server
+FROM golang:1.27 AS server
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
