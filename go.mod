@@ -2,7 +2,7 @@ module github.com/charles2ke/TitoMail
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.27.5
 
 ignore (
 	./e2e/node_modules
