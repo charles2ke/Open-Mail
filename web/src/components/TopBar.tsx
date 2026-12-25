@@ -13,7 +13,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { navigate, Link, useLocation } from "../router";
+import { navigate, Link, useLocation, withBase } from "../router";
 import { useSession } from "../session";
 import { avatarColor, initials } from "../util";
 import { Menu } from "./Menu";
@@ -136,7 +136,7 @@ export function TopBar({ query, onToggleSidebar, onShowShortcuts }: TopBarProps)
           <MenuIcon size={22} />
         </button>
         <Link to="/mail/inbox" className="brand" aria-label="TitoMail inbox">
-          <img src="/favicon.svg" alt="" width={32} height={32} />
+          <img src={withBase("/favicon.svg")} alt="" width={32} height={32} />
           <span>TitoMail</span>
         </Link>
       </div>

@@ -6,6 +6,10 @@ Everything is stored in one SQLite database.
 
 Project page: <https://charles2ke.github.io/TitoMail/>
 
+Demo: <https://charles2ke.github.io/TitoMail/demo/>. It is the web interface
+running in your browser with made-up sample data. Nothing is really sent, and
+changes are lost when you reload.
+
 ![The TitoMail calendar's week view, with London and Tokyo times beside the hours and a world clock](docs/screenshots/26-calendar-week.png)
 
 ## Features
@@ -526,10 +530,15 @@ Notes:
   interface's dependencies with `npm audit`, and runs CodeQL. It runs on
   pull requests, on pushes to `main` and weekly. Dependabot proposes
   dependency updates.
-- The `pages` workflow publishes `docs/` (the project page) to GitHub
-  Pages when it changes on `main`. After changing the web interface, run
-  `make e2e` and `make screenshots` to update its screenshots and the
-  README's.
+- The `pages` workflow publishes `docs/` (the project page) and the demo
+  to GitHub Pages when `docs/` or `web/` changes on `main`. After changing
+  the web interface, run `make e2e` and `make screenshots` to update its
+  screenshots and the README's.
+- The demo is the web interface built with `npm run build:demo` in `web/`.
+  In that mode `web/src/demo` answers the API requests in the browser from
+  sample data, so a new API endpoint needs a route in
+  `web/src/demo/server.ts`. Try it locally with
+  `npm run build:demo && npx vite preview --mode demo`.
 - The workflows build with the Go release named on the `toolchain` line of
   `go.mod`. Keep it on the latest patch release: `govulncheck` reports
   vulnerabilities in the standard library of older releases.
@@ -552,6 +561,7 @@ Code layout:
 | `internal/holidays` | Public holidays of the supported countries |
 | `internal/email` | MIME parsing, message building and HTML sanitizing |
 | `web` | React and TypeScript web interface |
+| `web/src/demo` | Sample data and an in-browser API for the demo |
 | `e2e` | Playwright tests |
 | `docs` | Project page published to GitHub Pages, and the screenshots |
 
