@@ -68,6 +68,17 @@ test("downloads an attachment", async ({ page }) => {
   expect(body.subarray(0, 8).toString()).toBe("%PDF-1.4");
 });
 
+test("downloads the original message without navigating away", async ({ page }) => {
+  await signIn(page, bob);
+  await row(page, "Your invoice #4821").locator(".row-subject").click();
+  const url = page.url();
+  await page.getByRole("button", { name: "More message actions" }).click();
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByText("Download message", { exact: true }).click()]);
+  expect(download.suggestedFilename()).toMatch(/\.eml$/);
+  expect(fs.readFileSync(await download.path(), "utf8")).toContain("Your invoice #4821");
+  expect(page.url()).toBe(url);
+});
+
 test("shows a conversation with quoted text folded away", async ({ page }, testInfo) => {
   await signIn(page, bob);
   await row(page, "Lunch on Friday?").locator(".row-subject").click();

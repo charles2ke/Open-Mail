@@ -1,6 +1,6 @@
 // Calendars and events of the demo.
 
-import { addDays, dayMillis, daysInMonth, diffDays, formatWhen, fromWall, lastOfMonth, parseRule, ruleDays, startOfWeek, utcDay, wallTime, weekday, type RepeatRule } from "../calendarTime";
+import { addDays, buildRule, dayMillis, daysInMonth, diffDays, formatWhen, fromWall, isValidZone, lastOfMonth, parseRule, ruleDays, startOfWeek, utcDay, wallTime, weekday, type RepeatRule } from "../calendarTime";
 import { describeRule } from "../components/EventEditor";
 import type { Calendar, CalendarEvent, CalendarSharing, EventInput, EventScope, HolidayRegion, ImportResult, Invite, PartStatus } from "../types";
 import { db, iso, isMine, newId, now, publish, type StoredCalendar, type StoredEvent, type StoredMessage } from "./db";
@@ -119,6 +119,44 @@ export function setFeed(id: number, enabled: boolean): CalendarSharing {
 
 const zoneOf = (e: StoredEvent) => (e.all_day ? "UTC" : e.time_zone || db.settings.calendar.time_zone || "UTC");
 
+function canCountRule(r: RepeatRule): boolean {
+  if (r.rest.length) return false;
+  if (r.freq === "YEARLY") return !r.byDay.length && !r.byMonthDay.length;
+  if (r.freq === "DAILY" || r.freq === "WEEKLY") {
+    return !r.byMonthDay.length && r.byDay.every((d) => /^[A-Z]{2}$/.test(d));
+  }
+  return !(r.byDay.length && r.byMonthDay.length) && r.byDay.every((d) => /^(?:\+?[1-5]|-1)?[A-Z]{2}$/.test(d));
+}
+
+function precedingCount(e: StoredEvent, inst: number): number {
+  if (!e.rrule) return 0;
+  const r = parseRule(e.rrule, zoneOf(e));
+  if (!r) return 0;
+  const zone = zoneOf(e);
+  const first = e.all_day ? { day: utcDay(e.start), minutes: 0 } : wallTime(e.start, zone);
+  const target = e.all_day ? utcDay(inst) : wallTime(inst, zone).day;
+  let count = 0;
+  for (let d = first.day, i = 0; d <= target && i < 20000; d = addDays(d, 1), i++) {
+    if (r.until && d > r.until) break;
+    if (d !== first.day && !matches(r, d, first.day)) continue;
+    const t = d === first.day ? e.start : e.all_day ? dayMillis(d) : fromWall(d, first.minutes, zone) + (e.start % 60_000 + 60_000) % 60_000;
+    if (t >= inst) break;
+    count++;
+  }
+  return count;
+}
+
+function rebaseInstant(t: number, inst: number, replacementStart: number, oldZone: string, newZone: string, allDay: boolean): number {
+  if (allDay) {
+    const delta = diffDays(utcDay(replacementStart), wallTime(inst, oldZone).day);
+    return dayMillis(addDays(wallTime(t, oldZone).day, delta));
+  }
+  const delta = diffDays(wallTime(replacementStart, newZone).day, wallTime(inst, oldZone).day);
+  const wall = wallTime(t, oldZone);
+  const targetMinutes = wallTime(replacementStart, newZone).minutes;
+  return fromWall(addDays(wall.day, delta), targetMinutes, newZone) + (replacementStart % 60_000 + 60_000) % 60_000;
+}
+
 function matches(r: RepeatRule, d: string, start: string): boolean {
   const wd = ruleDays[weekday(d)];
   const date = Number(d.slice(8));
@@ -160,8 +198,8 @@ function occurrences(e: StoredEvent, from: number, to: number): number[] {
   let count = 0;
   for (let d = first.day, i = 0; d <= last && i < 20000; d = addDays(d, 1), i++) {
     if (r.until && d > r.until) break;
-    if (!matches(r, d, first.day)) continue;
-    const t = e.all_day ? dayMillis(d) : fromWall(d, first.minutes, zone);
+    if (d !== first.day && !matches(r, d, first.day)) continue;
+    const t = d === first.day ? e.start : e.all_day ? dayMillis(d) : fromWall(d, first.minutes, zone) + (e.start % 60_000 + 60_000) % 60_000;
     if (r.count && ++count > r.count) break;
     if (e.cutoff !== undefined && t >= e.cutoff) break;
     if (e.exdates.includes(t)) continue;
@@ -379,19 +417,84 @@ export function updateEvent(id: number, input: EventInput, scope: EventScope, in
   writable(e.calendar_id);
   const inst = instance ? Date.parse(instance) : NaN;
   if (!e.rrule || Number.isNaN(inst) || scope === "all" || (scope === "following" && inst <= e.start)) {
-    const delta = e.rrule && !Number.isNaN(inst) ? e.start - inst : 0;
-    fromInput(e, input);
-    const dur = e.end - e.start;
-    e.start += delta;
-    e.end = e.start + dur;
-    if (delta) e.exdates = [];
+    const hadRecurrence = !!e.rrule;
+    const replacement = { ...e, guests: e.guests.map((g) => ({ ...g })) };
+    fromInput(replacement, input);
+    const oldZone = zoneOf(e);
+    const newZone = zoneOf(replacement);
+    const oldStart = e.start;
+    const oldEnd = e.end;
+    const oldExdates = e.exdates;
+    const oldCutoff = e.cutoff;
+    const occurrenceDuration = oldEnd - oldStart;
+    const reference = Number.isNaN(inst) ? oldStart : inst;
+    const timingChanged =
+      replacement.start !== reference ||
+      replacement.end - replacement.start !== occurrenceDuration ||
+      replacement.all_day !== e.all_day ||
+      replacement.time_zone !== e.time_zone;
+    let rebasedStart = replacement.start;
+    let rebasedExdates = replacement.exdates;
+    let rebasedCutoff = replacement.cutoff;
+    if (timingChanged && e.rrule && replacement.rrule) {
+      rebasedStart = rebaseInstant(e.start, reference, replacement.start, oldZone, newZone, replacement.all_day);
+      rebasedExdates = e.exdates.map((t) => rebaseInstant(t, reference, replacement.start, oldZone, newZone, replacement.all_day));
+      if (e.cutoff !== undefined) rebasedCutoff = rebaseInstant(e.cutoff, reference, replacement.start, oldZone, newZone, replacement.all_day);
+    }
+    Object.assign(e, replacement);
+    if (timingChanged && e.rrule && replacement.rrule) {
+      e.start = rebasedStart;
+      e.end = e.start + (replacement.end - replacement.start);
+      e.exdates = rebasedExdates;
+      if (rebasedCutoff !== undefined) e.cutoff = rebasedCutoff;
+      else delete e.cutoff;
+    } else if (replacement.rrule) {
+      if (hadRecurrence) {
+        e.start = oldStart;
+        e.end = oldEnd;
+        e.exdates = oldExdates;
+        if (oldCutoff !== undefined) e.cutoff = oldCutoff;
+        else delete e.cutoff;
+      } else {
+        e.start = replacement.start;
+        e.end = replacement.end;
+        e.exdates = [];
+        delete e.cutoff;
+      }
+    } else {
+      e.start = replacement.start;
+      e.end = replacement.end;
+      e.exdates = [];
+      delete e.cutoff;
+    }
     publish({ calendar: true });
-    return eventView(e, e.rrule ? e.start - delta : e.start);
+    return eventView(e, e.rrule ? replacement.start : e.start);
   }
   const split = blankEvent();
-  if (scope === "this") e.exdates.push(inst);
-  else e.cutoff = inst;
-  fromInput(split, { ...input, rrule: scope === "this" ? "" : input.rrule });
+  if (scope === "this") {
+    // Validate the replacement before excluding the original occurrence.
+    fromInput(split, { ...input, rrule: "" });
+    e.exdates.push(inst);
+  } else {
+    const oldRule = parseRule(e.rrule, zoneOf(e));
+    const unchangedInputRule = parseRule(input.rrule, input.time_zone || "UTC");
+    let splitInput = { ...input, rrule: input.rrule };
+    if (oldRule?.count && canCountRule(oldRule) &&
+      diffDays(wallTime(inst, zoneOf(e)).day, wallTime(e.start, zoneOf(e)).day) < 20000 &&
+      unchangedInputRule && unchangedInputRule.count === oldRule.count) {
+      unchangedInputRule.count = Math.max(1, unchangedInputRule.count - precedingCount(e, inst));
+      splitInput = { ...splitInput, rrule: buildRule(unchangedInputRule) };
+    }
+    fromInput(split, splitInput);
+    const oldZone = zoneOf(e);
+    const splitZone = zoneOf(split);
+    const movedExdates = e.exdates
+      .filter((t) => t >= inst)
+      .map((t) => rebaseInstant(t, inst, split.start, oldZone, splitZone, split.all_day));
+    split.exdates = movedExdates;
+    e.exdates = e.exdates.filter((t) => t < inst);
+    e.cutoff = inst;
+  }
   db.events.push(split);
   publish({ calendar: true });
   return eventView(split);
@@ -493,24 +596,65 @@ export function exportCalendar(id: number): Blob {
   const c = getCalendar(id);
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//TitoMail//Demo//EN", `X-WR-CALNAME:${icsText(c.name)}`];
   for (const e of db.events.filter((x) => x.calendar_id === id)) {
-    lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP${icsTime(now(), false)}`, `DTSTART${icsTime(e.start, e.all_day)}`, `DTEND${icsTime(e.end, e.all_day)}`, `SUMMARY:${icsText(e.title)}`);
+    const zone = zoneOf(e);
+    lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP${icsTime(now(), false)}`, `DTSTART${icsTime(e.start, e.all_day)}`, `DTEND${icsTime(e.end, e.all_day)}`);
+    lines.push(`SUMMARY:${icsText(e.title)}`);
     if (e.location) lines.push(`LOCATION:${icsText(e.location)}`);
     if (e.description) lines.push(`DESCRIPTION:${icsText(e.description)}`);
-    if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+    if (e.rrule) {
+      const r = parseRule(e.rrule, zone);
+      if (r) {
+        if (e.cutoff !== undefined && canCountRule(r) &&
+          diffDays(wallTime(e.cutoff, zone).day, wallTime(e.start, zone).day) < 20000) {
+          let count = 0;
+          const first = e.all_day ? { day: utcDay(e.start), minutes: 0 } : wallTime(e.start, zone);
+          const lastDay = e.all_day ? utcDay(e.cutoff) : wallTime(e.cutoff, zone).day;
+          for (let d = first.day, i = 0; d <= lastDay && i < 20000; d = addDays(d, 1), i++) {
+            if (r.until && d > r.until) break;
+            if (d !== first.day && !matches(r, d, first.day)) continue;
+            const t = d === first.day ? e.start : e.all_day ? dayMillis(d) : fromWall(d, first.minutes, zone) + (e.start % 60_000 + 60_000) % 60_000;
+            if (t >= e.cutoff) break;
+            if (r.count && count >= r.count) break;
+            count++;
+          }
+          r.count = count > 0 ? count : 1;
+          r.until = "";
+          lines.push(`RRULE:${buildRule(r)}`);
+        } else {
+          // Preserve the original rule verbatim when there is no split.
+          lines.push(`RRULE:${e.rrule}`);
+        }
+      } else {
+        lines.push(`RRULE:${e.rrule}`);
+      }
+    }
+    if (e.exdates.length) {
+      const prefix = e.all_day ? ";VALUE=DATE" : "";
+      const values = e.exdates.map((t) => {
+        const s = icsTime(t, e.all_day);
+        return s.slice(s.lastIndexOf(":") + 1);
+      });
+      lines.push(`EXDATE${prefix}:${values.join(",")}`);
+    }
     lines.push("END:VEVENT");
   }
   lines.push("END:VCALENDAR", "");
   return new Blob([lines.join("\r\n")], { type: "text/calendar" });
 }
 
-function parseICSTime(prop: string): { t: number; allDay: boolean } | null {
+function parseICSTime(prop: string): { t: number; allDay: boolean; zone: string } | null {
   const value = prop.slice(prop.lastIndexOf(":") + 1).trim();
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z?))?$/.exec(value);
   if (!m) return null;
-  if (!m[4]) return { t: Date.UTC(+m[1], +m[2] - 1, +m[3]), allDay: true };
+  if (!m[4]) return { t: Date.UTC(+m[1], +m[2] - 1, +m[3]), allDay: true, zone: "" };
   const wall = `${m[1]}-${m[2]}-${m[3]}`;
   const minutes = +m[4] * 60 + +m[5];
-  return { t: m[7] ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : fromWall(wall, minutes, db.settings.calendar.time_zone || "UTC"), allDay: false };
+  if (m[7]) return { t: Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]), allDay: false, zone: "UTC" };
+  const params = prop.slice(0, prop.indexOf(":"));
+  const tzid = /(?:^|;)TZID=([^;]+)/i.exec(params)?.[1].replace(/^"([^"]*)"$/, "$1");
+  if (tzid && !isValidZone(tzid)) return null;
+  const zone = tzid || db.settings.calendar.time_zone || "UTC";
+  return { t: fromWall(wall, minutes, zone) + Number(m[6]) * 1000, allDay: false, zone };
 }
 
 export async function importCalendar(id: number, file: Blob): Promise<ImportResult> {
@@ -534,6 +678,20 @@ export async function importCalendar(id: number, file: Blob): Promise<ImportResu
     const uid = value("UID") || `${crypto.randomUUID()}@example.com`;
     const existing = db.events.find((e) => e.uid === uid && e.calendar_id === id);
     const e = existing ?? blankEvent();
+    const exdates: number[] = [];
+    let invalidExdate = false;
+    for (const prop of props.filter((p) => p.toUpperCase().startsWith("EXDATE"))) {
+      const prefix = prop.slice(prop.indexOf(":") + 1);
+      for (const part of prefix.split(",")) {
+        const parsed = parseICSTime(prop.slice(0, prop.indexOf(":")) + ":" + part.trim());
+        if (parsed) exdates.push(parsed.t);
+        else invalidExdate = true;
+      }
+    }
+    if (invalidExdate) {
+      res.skipped++;
+      continue;
+    }
     Object.assign(e, {
       calendar_id: id,
       uid,
@@ -543,8 +701,10 @@ export async function importCalendar(id: number, file: Blob): Promise<ImportResu
       start: start.t,
       end: end && end.t > start.t ? end.t : start.t + (start.allDay ? 86400_000 : 3600_000),
       all_day: start.allDay,
-      time_zone: start.allDay ? "" : db.settings.calendar.time_zone,
+      time_zone: start.allDay ? "" : start.zone,
       rrule: value("RRULE"),
+      exdates,
+      cutoff: undefined,
     });
     if (existing) res.updated++;
     else {

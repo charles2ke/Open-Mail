@@ -618,7 +618,14 @@ export function send(cs: ComposeState): SendResult {
     inReplyTo: replyTo,
     attachments: resolveAttachments(cs.attachments ?? []),
   });
-  sent.compose = { ...cs, draft_id: undefined, schedule_at: undefined, secure: undefined, secure_draft: !!cs.secure };
+  const sentAttachments: AttachmentRef[] = (sent.attachments ?? []).map((a) => ({
+    message_id: sent.id,
+    part: a.part,
+    filename: a.filename,
+    content_type: a.content_type,
+    size: a.size,
+  }));
+  sent.compose = { ...cs, draft_id: undefined, schedule_at: undefined, secure: undefined, secure_draft: !!cs.secure, attachments: sentAttachments };
   if (cs.secure) sent.secure = { expires_at: iso(now() + (cs.secure.expires_days || 7) * 86400_000), failed_attempts: 0 };
   if (draft) draft.deleted = true;
   if (replyTo) replyTo.answered = true;
@@ -646,14 +653,28 @@ export function send(cs: ComposeState): SendResult {
     })),
   };
   db.queue.push(entry);
-  timers.set(entry.id, window.setTimeout(() => deliver(entry, sent), delay));
+  scheduleDelivery(entry, sent, sendAt);
   publish({ mailboxes: true, messages: true });
   return { queue_id: entry.id, send_at: iso(sendAt), scheduled, message_id: sent.id, thread_id: sent.thread_id };
+}
+
+const MAX_TIMER_DELAY = 2_147_483_647;
+
+function scheduleDelivery(entry: QueueEntry, sent: StoredMessage, sendAt: number) {
+  if (!db.queue.some((e) => e.id === entry.id)) return;
+  const remaining = sendAt - now();
+  if (remaining <= 0) {
+    deliver(entry, sent);
+    return;
+  }
+  window.clearTimeout(timers.get(entry.id));
+  timers.set(entry.id, window.setTimeout(() => scheduleDelivery(entry, sent, sendAt), Math.min(remaining, MAX_TIMER_DELAY)));
 }
 
 /** "Delivers" a message: it leaves the queue, and colleagues of the demo reply a little later. */
 function deliver(entry: QueueEntry, sent: StoredMessage) {
   timers.delete(entry.id);
+  if (!db.queue.some((e) => e.id === entry.id)) return;
   db.queue = db.queue.filter((e) => e.id !== entry.id);
   publish({ messages: true });
   const colleague = (sent.to ?? []).find((a) => autoRepliers.includes(a.address.toLowerCase()));
