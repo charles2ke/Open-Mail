@@ -585,19 +585,36 @@ function rememberInvite(id: number) {
 
 // --- iCalendar files ---
 
-function icsTime(t: number, allDay: boolean): string {
+function icsTime(t: number, allDay: boolean, zone?: string): string {
   const s = iso(t).replace(/[-:]/g, "");
-  return allDay ? `;VALUE=DATE:${s.slice(0, 8)}` : `:${s}`;
+  if (allDay) return `;VALUE=DATE:${s.slice(0, 8)}`;
+  if (!zone || zone === "UTC") return `:${s}`;
+  const wall = wallTime(t, zone);
+  const hours = String(Math.floor(wall.minutes / 60)).padStart(2, "0");
+  const minutes = String(wall.minutes % 60).padStart(2, "0");
+  return `;TZID=${zone}:${wall.day.replaceAll("-", "")}T${hours}${minutes}${s.slice(13, 15)}`;
 }
 
 const icsText = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\n/g, "\\n");
+
+function exportRule(rule: string, allDay: boolean, zone: string): string {
+  if (allDay) return rule;
+  return rule.replace(/(^|;)UNTIL=(\d{8})(?:T(\d{6})(Z?))?(?=;|$)/i, (match, prefix: string, day: string, time: string | undefined, z: string | undefined) => {
+    if (z) return match;
+    const date = `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6, 8)}`;
+    const minutes = time ? Number(time.slice(0, 2)) * 60 + Number(time.slice(2, 4)) : 1439;
+    const seconds = time ? Number(time.slice(4, 6)) : 59;
+    return `${prefix}UNTIL=${icsTime(fromWall(date, minutes, zone) + seconds * 1000, false).slice(1)}`;
+  });
+}
 
 export function exportCalendar(id: number): Blob {
   const c = getCalendar(id);
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//TitoMail//Demo//EN", `X-WR-CALNAME:${icsText(c.name)}`];
   for (const e of db.events.filter((x) => x.calendar_id === id)) {
     const zone = zoneOf(e);
-    lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP${icsTime(now(), false)}`, `DTSTART${icsTime(e.start, e.all_day)}`, `DTEND${icsTime(e.end, e.all_day)}`);
+    const eventZone = e.rrule && !e.all_day ? zone : undefined;
+    lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP${icsTime(now(), false)}`, `DTSTART${icsTime(e.start, e.all_day, eventZone)}`, `DTEND${icsTime(e.end, e.all_day, eventZone)}`);
     lines.push(`SUMMARY:${icsText(e.title)}`);
     if (e.location) lines.push(`LOCATION:${icsText(e.location)}`);
     if (e.description) lines.push(`DESCRIPTION:${icsText(e.description)}`);
@@ -619,19 +636,30 @@ export function exportCalendar(id: number): Blob {
           }
           r.count = count > 0 ? count : 1;
           r.until = "";
-          lines.push(`RRULE:${buildRule(r)}`);
+          lines.push(`RRULE:${exportRule(buildRule(r), e.all_day, zone)}`);
+        } else if (e.cutoff !== undefined && !r.count) {
+          const cutoff = e.all_day
+            ? icsTime(dayMillis(addDays(utcDay(e.cutoff), -1)), true).split(":")[1]
+            : icsTime(e.cutoff - 1000, false).slice(1);
+          const normalized = exportRule(e.rrule, e.all_day, zone);
+          const until = /(?:^|;)UNTIL=([^;]+)/i.exec(normalized)?.[1];
+          const existingUntil = until ? parseICSTime(`UNTIL:${until}`) : null;
+          const effectiveUntil = existingUntil && existingUntil.t < (e.all_day ? dayMillis(addDays(utcDay(e.cutoff), -1)) : e.cutoff - 1000)
+            ? until
+            : cutoff;
+          const rule = normalized.replace(/(?:^|;)UNTIL=[^;]*/i, "");
+          lines.push(`RRULE:${rule};UNTIL=${effectiveUntil}`);
         } else {
-          // Preserve the original rule verbatim when there is no split.
-          lines.push(`RRULE:${e.rrule}`);
+          lines.push(`RRULE:${exportRule(e.rrule, e.all_day, zone)}`);
         }
       } else {
         lines.push(`RRULE:${e.rrule}`);
       }
     }
     if (e.exdates.length) {
-      const prefix = e.all_day ? ";VALUE=DATE" : "";
+      const prefix = e.all_day ? ";VALUE=DATE" : eventZone && eventZone !== "UTC" ? `;TZID=${eventZone}` : "";
       const values = e.exdates.map((t) => {
-        const s = icsTime(t, e.all_day);
+        const s = icsTime(t, e.all_day, eventZone);
         return s.slice(s.lastIndexOf(":") + 1);
       });
       lines.push(`EXDATE${prefix}:${values.join(",")}`);
