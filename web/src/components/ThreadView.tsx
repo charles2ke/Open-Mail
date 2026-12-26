@@ -687,7 +687,17 @@ function ExpandedMessage({ m, isOnly, laterIds, onCollapse, onGone }: ExpandedPr
               },
               "separator",
               { label: "Show original", icon: <Code size={16} />, onSelect: () => window.open(`/api/messages/${m.id}/raw`, "_blank", "noopener") },
-              { label: "Download message", icon: <Download size={16} />, onSelect: () => (window.location.href = `/api/messages/${m.id}/raw?download=1`) },
+              {
+                label: "Download message",
+                icon: <Download size={16} />,
+                onSelect: () => {
+                  const link = document.createElement("a");
+                  link.href = `/api/messages/${m.id}/raw?download=1`;
+                  document.body.append(link);
+                  link.click();
+                  link.remove();
+                },
+              },
             ]}
           />
         </div>

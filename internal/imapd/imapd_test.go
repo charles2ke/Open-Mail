@@ -841,8 +841,9 @@ func TestAppendLimits(t *testing.T) {
 	_, err = appendMsg(c, "INBOX", big, nil)
 	expectCode(t, "APPEND over APPENDLIMIT", err, imap.ResponseCodeTooBig)
 
-	// imapclient drops its connection after a rejected synchronizing
-	// literal, so check with a raw client that the session stays usable.
+	// The limit is enforced before the literal is accepted, so a raw client
+	// gets TOOBIG instead of a continuation. go-imap then cannot resume the
+	// command line, so it ends the connection with BYE.
 	rc := dialRaw(t, env.addr)
 	rc.do(fmt.Sprintf("LOGIN %s %q", testUser, testPassword))
 	tag := rc.nextTag()
@@ -850,6 +851,13 @@ func TestAppendLimits(t *testing.T) {
 	if line := rc.readLine(); !strings.HasPrefix(line, tag+" NO [TOOBIG]") {
 		t.Errorf("APPEND over APPENDLIMIT: %q", line)
 	}
+	if line := rc.readLine(); !strings.HasPrefix(line, "* BYE") {
+		t.Errorf("after rejected APPEND: %q, want BYE", line)
+	}
+
+	// The account itself is unaffected: a new connection works.
+	rc = dialRaw(t, env.addr)
+	rc.do(fmt.Sprintf("LOGIN %s %q", testUser, testPassword))
 	rc.do("NOOP")
 
 	env.createUser(t, "bob@example.com", 2000)

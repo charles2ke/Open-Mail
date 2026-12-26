@@ -5,7 +5,7 @@ import { api, onUnauthorized, setCSRFToken } from "./api";
 import { useCalendar } from "./calendarContext";
 import { useEventStream, useHotkeys, useMediaQuery, usePersistentState } from "./hooks";
 import { keys, useLabels, useMailboxes } from "./queries";
-import { navigate, useLocation } from "./router";
+import { currentPath, navigate, useLocation, withBase } from "./router";
 import { SessionProvider, useSession, type Session } from "./session";
 import type { ChangeEvent, Label, Mailbox, SessionInfo, Settings, User } from "./types";
 import { displayName } from "./util";
@@ -52,7 +52,7 @@ export function App() {
       setCSRFToken(s.csrf_token ?? "");
       qc.setQueryData(keys.session, s);
       // Leave /setup?token=… so the token doesn't stay in the address bar or history.
-      if (location.pathname === "/setup" || location.pathname === "/login") navigate("/mail/inbox", { replace: true });
+      if (currentPath() === "/setup" || currentPath() === "/login") navigate("/mail/inbox", { replace: true });
     },
     [qc],
   );
@@ -359,7 +359,7 @@ function useNewMailNotifications(inboxId: number | undefined, settings: Settings
         seen.current = Math.max(seen.current, ...fresh.map((c) => c.latest_id));
         if (Notification.permission !== "granted" || (!document.hidden && document.hasFocus())) return;
         const show = (title: string, body: string, tag: string, to: string) => {
-          const n = new Notification(title, { body, tag, icon: "/favicon.svg" });
+          const n = new Notification(title, { body, tag, icon: withBase("/favicon.svg") });
           n.onclick = () => {
             window.focus();
             navigate(to);

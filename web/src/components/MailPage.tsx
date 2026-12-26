@@ -21,7 +21,7 @@ import { api } from "../api";
 import { useMailActions, type Target } from "../actions";
 import { useHotkeys, useMediaQuery } from "../hooks";
 import { keys, useLabels, useMailboxes } from "../queries";
-import { Link, navigate } from "../router";
+import { Link, navigate, withBase } from "../router";
 import { useSession } from "../session";
 import type { Conversation, ReadingPane } from "../types";
 import { fullDate, listDate, participantSummary, plural } from "../util";
@@ -301,7 +301,7 @@ function MailView({ route, view, pane }: { route: MailRoute; view: ResolvedView;
   const rowClick = (e: MouseEvent, c: Conversation, i: number) => {
     if ((e.target as HTMLElement).closest("button, input, a")) return;
     if ((e.ctrlKey || e.metaKey) && view.special !== "drafts") {
-      window.open(hrefFor(c), "_blank");
+      window.open(withBase(hrefFor(c)), "_blank");
       return;
     }
     openConv(c, i);

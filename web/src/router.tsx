@@ -1,6 +1,22 @@
 import { useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from "react";
 
-// A tiny router on top of the History API.
+// A tiny router on top of the History API. Routes are paths like
+// /mail/inbox; builds served below a base path (such as the demo on GitHub
+// Pages) keep that path in front of them in the address bar.
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+
+/** The address in the address bar for a route path. */
+export function withBase(to: string): string {
+  return base + to;
+}
+
+/** The route path of the address bar, without the base path. */
+export function currentPath(): string {
+  const p = location.pathname;
+  if (!base) return p;
+  return p === base || p.startsWith(base + "/") ? p.slice(base.length) || "/" : p;
+}
 
 const listeners = new Set<() => void>();
 
@@ -11,9 +27,9 @@ function notify() {
 window.addEventListener("popstate", notify);
 
 export function navigate(to: string, opts: { replace?: boolean } = {}) {
-  if (to === location.pathname + location.search) return;
-  if (opts.replace) history.replaceState(null, "", to);
-  else history.pushState(null, "", to);
+  if (to === currentPath() + location.search) return;
+  if (opts.replace) history.replaceState(null, "", withBase(to));
+  else history.pushState(null, "", withBase(to));
   notify();
 }
 
@@ -24,7 +40,7 @@ function subscribe(fn: () => void) {
   };
 }
 
-const snapshot = () => location.pathname + location.search;
+const snapshot = () => currentPath() + location.search;
 
 export interface Location {
   path: string;
@@ -60,5 +76,5 @@ export function Link({ to, replace, onClick, ...rest }: LinkProps) {
     e.preventDefault();
     navigate(to, { replace });
   };
-  return <a href={to} onClick={handle} {...rest} />;
+  return <a href={withBase(to)} onClick={handle} {...rest} />;
 }

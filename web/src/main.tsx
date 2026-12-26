@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError } from "./api";
 import { App } from "./App";
 import { SecureMessagePage } from "./components/SecureMessage";
+import { currentPath } from "./router";
 import "./styles.css";
 
 const queryClient = new QueryClient({
@@ -18,12 +19,23 @@ const queryClient = new QueryClient({
 
 // Recipients of secure messages open /secure/<token> from an email; the page
 // works without signing in.
-const secureToken = /^\/secure\/([A-Za-z0-9_-]+)\/?$/.exec(location.pathname)?.[1];
+const secureToken = /^\/secure\/([A-Za-z0-9_-]+)\/?$/.exec(currentPath())?.[1];
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      {secureToken ? <SecureMessagePage token={secureToken} /> : <App />}
-    </QueryClientProvider>
-  </StrictMode>,
-);
+function render() {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        {secureToken ? <SecureMessagePage token={secureToken} /> : <App />}
+      </QueryClientProvider>
+    </StrictMode>,
+  );
+}
+
+// "vite build --mode demo" builds a demo that runs without a server.
+if (import.meta.env.MODE === "demo") {
+  import("./demo").then((demo) => {
+    if (demo.installDemo()) render();
+  });
+} else {
+  render();
+}

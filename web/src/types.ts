@@ -281,7 +281,7 @@ export interface SendResult {
   queue_id: number;
   send_at: string;
   scheduled: boolean;
-  message_id: string;
+  message_id: number;
   thread_id: number;
 }
 
