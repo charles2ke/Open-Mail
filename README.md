@@ -1,6 +1,6 @@
-# TitoMail
+# Open-Mail
 
-TitoMail is a self-hosted email server with a webmail client and a calendar. It is a single Go binary that receives and sends mail over SMTP,
+A self-hosted email server with a webmail client and a calendar. It is a single Go binary that receives and sends mail over SMTP,
 serves IMAP to desktop and phone mail apps, and embeds a React web interface.
 Everything is stored in one SQLite database.
 
