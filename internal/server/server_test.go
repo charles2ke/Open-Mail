@@ -727,6 +727,46 @@ func TestRunFirstStartSetup(t *testing.T) {
 	}
 }
 
+func TestWriteSetupURLReplacesPrivately(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, setupURLFile)
+	oldContents := []byte("old setup link\n")
+	if err := os.WriteFile(path, oldContents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldFile, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFile.Close()
+
+	const publicURL, token = "https://mail.example.test", "new-token"
+	if err := writeSetupURL(dir, publicURL, token); err != nil {
+		t.Fatal(err)
+	}
+	gotOldContents, err := io.ReadAll(oldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotOldContents, oldContents) {
+		t.Errorf("previously opened file contents: %q, want %q", gotOldContents, oldContents)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := publicURL + "/setup?token=" + token + "\n"; string(got) != want {
+		t.Errorf("setup URL file contents: %q, want %q", got, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("setup URL permissions: %o, want 600", info.Mode().Perm())
+	}
+}
+
 // TestRunACMEHTTPChallenge checks that HTTP-01 challenges are answered on
 // the plain HTTP listener, with and without an HTTPS listener.
 func TestRunACMEHTTPChallenge(t *testing.T) {

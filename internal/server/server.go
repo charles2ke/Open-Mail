@@ -349,10 +349,25 @@ func writeSetupURL(dataDir, publicURL, token string) error {
 		}
 		return nil
 	}
-	if err := os.WriteFile(path, []byte(publicURL+"/setup?token="+token+"\n"), 0o600); err != nil {
+	f, err := os.CreateTemp(dataDir, "."+setupURLFile+"-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	tmpPath := f.Name()
+	defer func() {
+		f.Close()
+		os.Remove(tmpPath)
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte(publicURL + "/setup?token=" + token + "\n")); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func tlsSetup(cfg config.Config, st *store.Store, log *slog.Logger) (web, mail *tls.Config, mgr *autocert.Manager, err error) {
