@@ -122,6 +122,9 @@ func Run(ctx context.Context, opts Options) error {
 		Dial:            opts.Dial,
 		Logger:          log.With("service", "delivery"),
 	}
+	if cfg.SpamAIEndpoint != "" {
+		dopts.SpamClassifier = delivery.NewOpenAISpamClassifier(cfg.SpamAIEndpoint, cfg.SpamAIModel, cfg.SpamAIAPIKey)
+	}
 	if cfg.RelayHost != "" {
 		dopts.Relay = &delivery.Relay{Host: cfg.RelayHost, Port: cfg.RelayPort, Username: cfg.RelayUsername,
 			Password: cfg.RelayPassword, TLS: cfg.RelayTLS}

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -73,6 +75,13 @@ type Config struct {
 	// InboundAuthChecks enables SPF, DKIM and DMARC verification for
 	// messages received from the internet.
 	InboundAuthChecks bool
+
+	// SpamAIEndpoint is an explicitly configured OpenAI-compatible chat
+	// completions endpoint. Empty disables AI classification.
+	SpamAIEndpoint   string
+	SpamAIModel      string
+	SpamAIAPIKey     string
+	SpamAIAPIKeyFile string
 
 	// AdminEmail and AdminPassword bootstrap the first administrator.
 	AdminEmail    string
@@ -203,6 +212,10 @@ func Register(fs *flag.FlagSet, cfg *Config) {
 	boolean(&cfg.DisableOutbound, "disable-outbound", "TITOMAIL_DISABLE_OUTBOUND", "keep remote mail queued instead of delivering it")
 	duration(&cfg.QueueMaxAge, "queue-max-age", "TITOMAIL_QUEUE_MAX_AGE", "how long to retry outbound delivery before bouncing")
 	boolean(&cfg.InboundAuthChecks, "inbound-auth-checks", "TITOMAIL_INBOUND_AUTH_CHECKS", "verify SPF/DKIM/DMARC on inbound mail")
+	str(&cfg.SpamAIEndpoint, "spam-ai-endpoint", "TITOMAIL_SPAM_AI_ENDPOINT", "OpenAI-compatible chat completions URL for opt-in AI spam classification")
+	str(&cfg.SpamAIModel, "spam-ai-model", "TITOMAIL_SPAM_AI_MODEL", "model name for AI spam classification")
+	str(&cfg.SpamAIAPIKey, "spam-ai-api-key", "TITOMAIL_SPAM_AI_API_KEY", "API key for AI spam classification")
+	str(&cfg.SpamAIAPIKeyFile, "spam-ai-api-key-file", "TITOMAIL_SPAM_AI_API_KEY_FILE", "read AI spam classification API key from a file")
 	str(&cfg.AdminEmail, "admin-email", "TITOMAIL_ADMIN_EMAIL", "bootstrap administrator address (created on first start)")
 	str(&cfg.AdminPassword, "admin-password", "TITOMAIL_ADMIN_PASSWORD", "bootstrap administrator password")
 	str(&cfg.AdminPasswordFile, "admin-password-file", "TITOMAIL_ADMIN_PASSWORD_FILE", "read the bootstrap administrator password from this file")
@@ -260,6 +273,22 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("outbound-tls must be opportunistic, require or verify (got %q)", c.OutboundTLS))
 	}
+	if c.SpamAIEndpoint != "" {
+		u, err := url.Parse(c.SpamAIEndpoint)
+		if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil || u.Fragment != "" ||
+			(strings.ToLower(u.Scheme) != "https" &&
+				!(strings.ToLower(u.Scheme) == "http" && isLoopbackHost(u.Hostname()))) {
+			errs = append(errs, errors.New("spam-ai-endpoint must be an HTTPS URL (HTTP is allowed only for localhost or a loopback IP)"))
+		}
+		if c.SpamAIModel == "" {
+			errs = append(errs, errors.New("spam-ai-model is required when spam-ai-endpoint is set"))
+		}
+	} else if c.SpamAIModel != "" || c.SpamAIAPIKey != "" || c.SpamAIAPIKeyFile != "" {
+		errs = append(errs, errors.New("spam-ai-model and API key options require spam-ai-endpoint"))
+	}
+	if c.SpamAIAPIKey != "" && c.SpamAIAPIKeyFile != "" {
+		errs = append(errs, errors.New("spam-ai-api-key and spam-ai-api-key-file are mutually exclusive"))
+	}
 	if c.MaxMessageBytes <= 0 {
 		errs = append(errs, errors.New("max-message-bytes must be positive"))
 	}
@@ -308,6 +337,7 @@ func (c *Config) loadSecrets() []error {
 	}{
 		{"admin-password", &c.AdminPasswordFile, &c.AdminPassword},
 		{"relay-password", &c.RelayPasswordFile, &c.RelayPassword},
+		{"spam-ai-api-key", &c.SpamAIAPIKeyFile, &c.SpamAIAPIKey},
 	} {
 		if *s.file == "" {
 			continue
@@ -330,6 +360,14 @@ func (c *Config) loadSecrets() []error {
 		*s.value, *s.file = v, ""
 	}
 	return errs
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func portSuffix(addr, defaultPort string) string {

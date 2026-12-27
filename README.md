@@ -353,6 +353,10 @@ take precedence, and invalid values stop the server at startup.
 | `-disable-outbound` | `TITOMAIL_DISABLE_OUTBOUND` | `false` | Keep remote mail queued |
 | `-queue-max-age` | `TITOMAIL_QUEUE_MAX_AGE` | `120h` | How long to retry before bouncing |
 | `-inbound-auth-checks` | `TITOMAIL_INBOUND_AUTH_CHECKS` | `true` | Verify SPF, DKIM and DMARC |
+| `-spam-ai-endpoint` | `TITOMAIL_SPAM_AI_ENDPOINT` | | Opt in to an OpenAI-compatible AI spam classifier |
+| `-spam-ai-model` | `TITOMAIL_SPAM_AI_MODEL` | | Model name required when an AI endpoint is configured |
+| `-spam-ai-api-key` | `TITOMAIL_SPAM_AI_API_KEY` | | API key (prefer the file option below) |
+| `-spam-ai-api-key-file` | `TITOMAIL_SPAM_AI_API_KEY_FILE` | | Read the AI provider API key from a file |
 | `-admin-email`, `-admin-password` | `TITOMAIL_ADMIN_EMAIL`, `TITOMAIL_ADMIN_PASSWORD` | | Create this administrator on first start |
 | `-admin-password-file` | `TITOMAIL_ADMIN_PASSWORD_FILE` | | Read the administrator password from a file |
 | `-secure-cookies` | `TITOMAIL_SECURE_COOKIES` | `false` | Always mark cookies Secure (automatic with `-https-addr` or an `https://` public URL) |
@@ -369,6 +373,23 @@ Notes:
   Docker or Kubernetes secret, so that it isn't in the environment or the
   process list. A final newline is ignored. They can't be combined with the
   matching `-*-password` option.
+- AI spam detection is disabled unless `-spam-ai-endpoint` and
+  `-spam-ai-model` are configured. The endpoint must use HTTPS, except for
+  localhost or a loopback IP (for a local model server). For example:
+
+  ```sh
+  export TITOMAIL_SPAM_AI_ENDPOINT=http://127.0.0.1:11434/v1/chat/completions
+  export TITOMAIL_SPAM_AI_MODEL=your-local-model
+  ```
+
+  When enabled, inbound SMTP mail is classified before delivery. Only the
+  sender address, subject and up to 5,000 characters of plain-text body are
+  sent; raw headers and attachments are not. Configure only a provider you
+  trust with this data. A message is automatically treated as spam only
+  when the model returns a spam verdict with at least 95% confidence.
+  Classifier errors and lower-confidence verdicts do not move mail to Junk.
+  Trusted senders, contacts, and `Never Spam` filters continue to override
+  spam routing.
 - For interactive CLI commands, prefer the password prompt or standard
   input over `TITOMAIL_PASSWORD`; environment variables may be visible to
   other processes running under the same account.
@@ -616,8 +637,9 @@ Reports and fixes are welcome.
 
 ## Limitations
 
-- Junk detection relies on SPF, DKIM and DMARC results and your filters.
-  There is no content or reputation scoring, and no virus scanning.
+- Without an explicitly configured AI endpoint, junk detection relies on
+  SPF, DKIM, DMARC results, sender preferences and your filters. There is
+  no reputation scoring or virus scanning.
 - There is no POP3, JMAP, CalDAV/CardDAV, Exchange ActiveSync, two-factor
   authentication or single sign-on. Other calendar apps can only subscribe
   to a calendar (read-only) or import it.
