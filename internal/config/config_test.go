@@ -97,11 +97,29 @@ func TestLoadSpamAIConfiguration(t *testing.T) {
 	if _, err := Load([]string{"-spam-ai-endpoint", "http://127.0.0.1:11434/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err != nil {
 		t.Fatalf("rejected loopback HTTP endpoint: %v", err)
 	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "http://[::1]:11434/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err != nil {
+		t.Fatalf("rejected IPv6 loopback HTTP endpoint: %v", err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://user@ai.example.test/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err == nil {
+		t.Fatal("accepted credentials in the AI endpoint URL")
+	}
 	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test/v1/chat/completions"}); err == nil {
 		t.Fatal("accepted an AI endpoint without a model")
 	}
 	if _, err := Load([]string{"-spam-ai-model", "mail-filter"}); err == nil {
 		t.Fatal("accepted a model without an AI endpoint")
+	}
+	keyFile := filepath.Join(t.TempDir(), "spam-ai-key")
+	if err := os.WriteFile(keyFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test", "-spam-ai-model", "m",
+		"-spam-ai-api-key", "key", "-spam-ai-api-key-file", keyFile}); err == nil {
+		t.Fatal("accepted both AI API key options")
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test", "-spam-ai-model", "m",
+		"-spam-ai-api-key-file", filepath.Join(t.TempDir(), "missing")}); err == nil {
+		t.Fatal("accepted a missing AI API key file")
 	}
 }
 

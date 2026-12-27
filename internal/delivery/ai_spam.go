@@ -16,7 +16,7 @@ import (
 
 const (
 	aiSpamConfidenceThreshold = 0.95
-	aiSpamRequestTimeout      = 8 * time.Second
+	aiSpamRequestTimeout      = 3 * time.Second
 	aiSpamResponseLimit       = 16 << 10
 	aiSpamBodyLimit           = 5000
 )
@@ -115,13 +115,31 @@ func (c *OpenAISpamClassifier) Classify(ctx context.Context, msg *email.Message)
 	if err := json.Unmarshal(data, &response); err != nil || len(response.Choices) == 0 {
 		return false, 0, errors.New("invalid spam classifier response")
 	}
+	verdict, err := parseAISpamVerdict(response.Choices[0].Message.Content)
+	if err != nil {
+		return false, 0, err
+	}
+	return verdict.Spam, verdict.Confidence, nil
+}
+
+func parseAISpamVerdict(content string) (struct {
+	Spam       bool    `json:"spam"`
+	Confidence float64 `json:"confidence"`
+}, error) {
 	var verdict struct {
 		Spam       bool    `json:"spam"`
 		Confidence float64 `json:"confidence"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(response.Choices[0].Message.Content)), &verdict); err != nil ||
-		verdict.Confidence < 0 || verdict.Confidence > 1 {
-		return false, 0, errors.New("invalid spam classifier verdict")
+	content = strings.TrimSpace(content)
+	if strings.HasPrefix(content, "```") && strings.HasSuffix(content, "```") {
+		content = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(content, "```"), "```"))
+		if line, rest, ok := strings.Cut(content, "\n"); ok && strings.EqualFold(strings.TrimSpace(line), "json") {
+			content = strings.TrimSpace(rest)
+		}
 	}
-	return verdict.Spam, verdict.Confidence, nil
+	if err := json.Unmarshal([]byte(content), &verdict); err != nil ||
+		verdict.Confidence < 0 || verdict.Confidence > 1 {
+		return verdict, errors.New("invalid spam classifier verdict")
+	}
+	return verdict, nil
 }

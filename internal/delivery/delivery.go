@@ -144,6 +144,28 @@ func (d *Deliverer) ClassifySpam(ctx context.Context, msg *email.Message) bool {
 	return spam && confidence >= aiSpamConfidenceThreshold
 }
 
+// ShouldClassifySpam reports whether user-specific rules leave this message
+// eligible for AI classification.
+func (d *Deliverer) ShouldClassifySpam(ctx context.Context, u *store.User, msg *email.Message) bool {
+	from := msg.PrimaryFrom().Address
+	pref := d.st.GetSenderPref(ctx, u.ID, from)
+	if pref == store.SenderTrusted || pref == store.SenderBlocked ||
+		(from != "" && d.st.IsContact(ctx, u.ID, from)) {
+		return false
+	}
+	filters, err := d.st.ListFilters(ctx, u.ID)
+	if err != nil {
+		d.log.Warn("checking AI spam filter overrides failed")
+		return false
+	}
+	for _, f := range filters {
+		if f.Enabled && f.Actions.NeverSpam && f.Criteria.Matches(msg) {
+			return false
+		}
+	}
+	return true
+}
+
 // ResolveRecipient finds the local user that receives mail for addr. Mail
 // to postmaster@ and abuse@ any local domain goes to the first
 // administrator unless an explicit alias exists.

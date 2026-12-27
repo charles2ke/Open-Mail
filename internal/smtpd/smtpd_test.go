@@ -203,10 +203,16 @@ func TestMXRecipientChecks(t *testing.T) {
 	}
 }
 
-type testSpamClassifier struct{ calls int }
+type testSpamClassifier struct {
+	calls int
+	err   error
+}
 
 func (c *testSpamClassifier) Classify(_ context.Context, _ *email.Message) (bool, float64, error) {
 	c.calls++
+	if c.err != nil {
+		return false, 0, c.err
+	}
 	return true, 0.99, nil
 }
 
@@ -225,6 +231,39 @@ func TestMXUsesAISpamClassifier(t *testing.T) {
 	}
 	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 0 {
 		t.Fatalf("Inbox contains %d messages, want none", len(got))
+	}
+}
+
+func TestMXSkipsAISpamForTrustedSender(t *testing.T) {
+	classifier := &testSpamClassifier{}
+	e := setup(t, true, classifier)
+	if err := e.st.SetSenderPref(context.Background(), e.bob.ID, "sender@outside.test", store.SenderTrusted); err != nil {
+		t.Fatal(err)
+	}
+	data := message("sender@outside.test", "bob@example.test", "personal message", "")
+	if err := transact(e.mx, nil, "sender@outside.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	if classifier.calls != 0 {
+		t.Fatalf("classifier called %d times for trusted sender", classifier.calls)
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 1 {
+		t.Fatalf("Inbox contains %d messages, want one", len(got))
+	}
+}
+
+func TestMXAIClassifierFailureFailsOpen(t *testing.T) {
+	classifier := &testSpamClassifier{err: errors.New("unavailable")}
+	e := setup(t, true, classifier)
+	data := message("sender@outside.test", "bob@example.test", "ordinary message", "")
+	if err := transact(e.mx, nil, "sender@outside.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	if classifier.calls != 1 {
+		t.Fatalf("classifier called %d times, want once", classifier.calls)
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 1 {
+		t.Fatalf("Inbox contains %d messages, want one", len(got))
 	}
 }
 

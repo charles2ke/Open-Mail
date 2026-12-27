@@ -369,10 +369,10 @@ take precedence, and invalid values stop the server at startup.
 
 Notes:
 
-- The `-*-password-file` options read a secret from a file, such as a
-  Docker or Kubernetes secret, so that it isn't in the environment or the
-  process list. A final newline is ignored. They can't be combined with the
-  matching `-*-password` option.
+- The `-*-password-file` and `-spam-ai-api-key-file` options read a secret
+  from a file, such as a Docker or Kubernetes secret, keeping it out of the
+  environment and process list. A final newline is ignored. A file option
+  can't be combined with its matching value option.
 - AI spam detection is disabled unless `-spam-ai-endpoint` and
   `-spam-ai-model` are configured. The endpoint must use HTTPS, except for
   localhost or a loopback IP (for a local model server). For example:
@@ -385,11 +385,14 @@ Notes:
   When enabled, inbound SMTP mail is classified before delivery. Only the
   sender address, subject and up to 5,000 characters of plain-text body are
   sent; raw headers and attachments are not. Configure only a provider you
-  trust with this data. A message is automatically treated as spam only
-  when the model returns a spam verdict with at least 95% confidence.
-  Classifier errors and lower-confidence verdicts do not move mail to Junk.
-  Trusted senders, contacts, and `Never Spam` filters continue to override
-  spam routing.
+  trust with this data. Classification is skipped when every recipient
+  already trusts or blocks the sender, has the sender in contacts, or has
+  a matching `Never Spam` filter. A message is automatically treated as
+  spam only when the model returns a spam verdict with at least 95%
+  confidence. Classifier errors (after at most 3 seconds) and
+  lower-confidence verdicts do not move mail to Junk. Model judgments can
+  be wrong, so check the Junk folder. Trusted senders, contacts, and
+  `Never Spam` filters continue to override spam routing.
 - For interactive CLI commands, prefer the password prompt or standard
   input over `TITOMAIL_PASSWORD`; environment variables may be visible to
   other processes running under the same account.
