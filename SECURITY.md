@@ -11,7 +11,7 @@ Please don't report vulnerabilities in public issues, pull requests or
 discussions.
 
 Report them privately through GitHub's
-[private vulnerability reporting](https://github.com/charles2ke/TitoMail/security/advisories/new)
+[private vulnerability reporting](https://github.com/charles2ke/Open-Mail/security/advisories/new)
 (**Report a vulnerability** on the repository's **Security** tab). If that
 isn't available, open an issue that asks for a private way to send a
 report, without any details of the vulnerability.

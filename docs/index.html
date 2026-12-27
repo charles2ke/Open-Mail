@@ -180,7 +180,7 @@
       <a href="#screenshots">Screenshots</a>
       <a href="#get-started">Get started</a>
       <a href="demo/">Demo</a>
-      <a href="https://github.com/charles2ke/TitoMail">GitHub</a>
+      <a href="https://github.com/charles2ke/Open-Mail">GitHub</a>
     </nav>
   </div>
 </header>
@@ -197,7 +197,7 @@
       <p class="actions">
         <a class="btn primary" href="#get-started">Get started</a>
         <a class="btn" href="demo/">Try the demo</a>
-        <a class="btn" href="https://github.com/charles2ke/TitoMail">View on GitHub</a>
+        <a class="btn" href="https://github.com/charles2ke/Open-Mail">View on GitHub</a>
       </p>
       <a class="shot" href="screenshots/26-calendar-week.png">
         <img src="screenshots/26-calendar-week.png" width="1440" height="900"
@@ -381,10 +381,11 @@
         <div>
           <h3>Try it on your computer</h3>
           <p>You need Go 1.26 or newer, Node.js 20.19+ or 22.12+ and <code>make</code>.</p>
-          <pre><code>git clone https://github.com/charles2ke/TitoMail.git
-cd TitoMail
+          <pre><code>git clone https://github.com/charles2ke/Open-Mail.git
+cd Open-Mail
 make run</code></pre>
-          <p>The log prints a one-time setup link. Open it to create the first administrator. The web
+          <p>The one-time setup link is written to <code>data/setup-url</code> with owner-only
+            permissions. Open it to create the first administrator. The web
             interface is at <code>http://localhost:8080</code>; in this mode, mail for other domains isn't
             sent.</p>
         </div>
@@ -393,10 +394,11 @@ make run</code></pre>
           <p>Set <code>TITOMAIL_HOSTNAME</code> and <code>TITOMAIL_ACME_EMAIL</code> in
             <code>docker-compose.yml</code>, point the hostname's A/AAAA records at the server, then:</p>
           <pre><code>docker compose up -d
-docker compose logs titomail   # shows the setup link</code></pre>
+docker compose cp titomail:/data/setup-url ./setup-url
+cat setup-url</code></pre>
           <p>Open the setup link, create the administrator, and add the DNS records shown under
             <strong>Administration → Domains</strong>. The
-            <a href="https://github.com/charles2ke/TitoMail#running-in-production">README</a> covers the
+            <a href="https://github.com/charles2ke/Open-Mail#running-in-production">README</a> covers the
             requirements (port 25, reverse DNS), relays and reverse proxies.</p>
         </div>
       </div>
@@ -412,7 +414,7 @@ docker compose logs titomail   # shows the setup link</code></pre>
         <p>Not tested yet: exchanging mail with real providers such as Gmail and Outlook.com, obtaining
           certificates from Let's Encrypt, real mail apps such as Thunderbird, Apple Mail and Outlook, and
           other calendar apps (invitations and subscriptions). See the
-          <a href="https://github.com/charles2ke/TitoMail#limitations">limitations</a>. Reports and fixes are
+          <a href="https://github.com/charles2ke/Open-Mail#limitations">limitations</a>. Reports and fixes are
           welcome.</p>
       </div>
     </div>
@@ -422,11 +424,11 @@ docker compose logs titomail   # shows the setup link</code></pre>
 <footer>
   <div class="wrap">
     <span>TitoMail is free software under the
-      <a href="https://github.com/charles2ke/TitoMail/blob/main/LICENSE">GNU AGPL v3.0</a>.</span>
+      <a href="https://github.com/charles2ke/Open-Mail/blob/main/LICENSE">GNU AGPL v3.0</a>.</span>
     <nav aria-label="Project">
-      <a href="https://github.com/charles2ke/TitoMail">Source code</a>
-      <a href="https://github.com/charles2ke/TitoMail#readme">README</a>
-      <a href="https://github.com/charles2ke/TitoMail/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/charles2ke/Open-Mail">Source code</a>
+      <a href="https://github.com/charles2ke/Open-Mail#readme">README</a>
+      <a href="https://github.com/charles2ke/Open-Mail/blob/main/SECURITY.md">Security</a>
     </nav>
   </div>
 </footer>

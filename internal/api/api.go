@@ -133,7 +133,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), interest-cohort=()")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
-		"img-src 'self' data: blob: https: http:; font-src 'self' data: https:; connect-src 'self'; "+
+		"img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self'; "+
 		"frame-src 'self' about: data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	if a.isHTTPS(r) {
 		h.Set("Strict-Transport-Security", hsts(r.Host))

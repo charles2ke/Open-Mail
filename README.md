@@ -146,9 +146,9 @@ This builds everything and starts a development server:
 | Submission  | localhost:1587          |
 | IMAP        | localhost:1143          |
 
-The log prints a one-time setup link
-(`http://localhost:8080/setup?token=...`). Open it to create the first
-administrator. The mail domain is taken from the administrator's address.
+The one-time setup link is written to `data/setup-url` with owner-only
+permissions; open that URL to create the first administrator. The mail
+domain is taken from the administrator's address.
 
 In this mode:
 
@@ -178,10 +178,13 @@ the second account under **Administration → Users**.
 
    ```sh
    docker compose up -d
-   docker compose logs titomail   # shows the setup link
+   docker compose cp titomail:/data/setup-url ./setup-url
+   cat setup-url
    ```
 
-4. Open the setup link and create the administrator. Then add the
+4. Open the setup link and create the administrator, then securely delete
+   the local `setup-url` file. For unattended production setup, prefer
+   `TITOMAIL_ADMIN_EMAIL` and `TITOMAIL_ADMIN_PASSWORD_FILE` instead. Then add the
    remaining DNS records shown under
    **Administration → Domains → DNS records** (see
    [DNS records](#dns-records)).
@@ -366,6 +369,9 @@ Notes:
   Docker or Kubernetes secret, so that it isn't in the environment or the
   process list. A final newline is ignored. They can't be combined with the
   matching `-*-password` option.
+- For interactive CLI commands, prefer the password prompt or standard
+  input over `TITOMAIL_PASSWORD`; environment variables may be visible to
+  other processes running under the same account.
 - `-outbound-tls` applies to delivery straight to MX hosts, not to the
   relay:
   - `opportunistic` encrypts when the receiving server offers STARTTLS,
@@ -373,8 +379,9 @@ Notes:
     as most mail servers do.
   - `require` refuses to deliver without encryption.
   - `verify` also requires a certificate that is valid for the MX host
-    name. Many mail servers don't have one, so mail to them won't be
-    delivered.
+    name. Set `TITOMAIL_OUTBOUND_TLS=verify` when verified TLS is required;
+    many mail servers don't have a valid certificate, so mail to them won't
+    be delivered.
 - Direct delivery is refused when an MX host has only private, loopback or
   link-local addresses, so that DNS records can't point the server at
   internal services. Such mail is retried and eventually bounced.
@@ -475,12 +482,17 @@ they are obtained again.
   the server isn't ready. The Docker image uses it as its `HEALTHCHECK`.
 - Logs go to standard error. `-log-format json` writes one JSON object per
   line for log collectors.
+- Metrics and external error tracking are not built in. Use structured
+  logs and the health endpoints; the project has not yet been validated in
+  production.
 
 ## Security
 
 - Passwords are stored as bcrypt hashes. Sign-in attempts are throttled by
   client network and by account, for the web interface, IMAP and SMTP
   alike.
+- Web and administrator sign-in currently support passwords only; there
+  is no second-factor authentication.
 - Web sessions use `HttpOnly`, `SameSite` cookies and CSRF tokens. Only a
   hash of each session token is stored.
 - HTML email is sanitized and shown in a sandboxed frame. Attachments are
@@ -591,6 +603,14 @@ Not tested yet:
 - Exchanging invitations with other calendar apps, such as Google
   Calendar, Outlook and Apple Calendar, and subscribing to a secret
   address from them.
+
+## Releases
+
+There are no published releases yet. `make build` embeds the version from
+the latest Git tag (or commit when there is no tag), and the build uses
+`-trimpath`. Record user-facing changes in [CHANGELOG.md](CHANGELOG.md)
+before creating a version tag. Release automation, signed artifacts and
+an SBOM are not yet provided.
 
 Reports and fixes are welcome.
 

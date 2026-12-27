@@ -784,6 +784,9 @@ func TestStaticAutoconfigAndHeaders(t *testing.T) {
 			t.Errorf("missing %s header", h)
 		}
 	}
+	if strings.Contains(resp.Header.Get("Content-Security-Policy"), "http:") {
+		t.Error("Content-Security-Policy allows images over plain HTTP")
+	}
 	resp, body = get("/assets/app.js")
 	if body != big || !strings.Contains(resp.Header.Get("Cache-Control"), "immutable") || !strings.Contains(resp.Header.Get("Content-Type"), "javascript") {
 		t.Fatalf("asset: %v", resp.Header)

@@ -37,6 +37,8 @@ import (
 // DatabaseFile is the name of the SQLite database inside the data directory.
 const DatabaseFile = "titomail.db"
 
+const setupURLFile = "setup-url"
+
 // TrashRetention is how long messages stay in Trash and Junk before they
 // are deleted permanently.
 const TrashRetention = 30 * 24 * time.Hour
@@ -99,6 +101,9 @@ func Run(ctx context.Context, opts Options) error {
 	setupToken, err := bootstrap(ctx, st, cfg, log)
 	if err != nil {
 		return err
+	}
+	if err := writeSetupURL(cfg.DataDir, cfg.PublicURL, setupToken); err != nil {
+		return fmt.Errorf("preparing private setup URL: %w", err)
 	}
 
 	webTLS, mailTLS, acmeMgr, err := tlsSetup(cfg, st, log)
@@ -252,7 +257,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if setupToken != "" {
 		log.Warn("no accounts exist yet: open the setup page to create the first administrator",
-			"url", cfg.PublicURL+"/setup?token="+setupToken)
+			"file", filepath.Join(cfg.DataDir, setupURLFile))
 	}
 	log.Info("TitoMail started", "version", opts.Version, "hostname", cfg.Hostname, "url", cfg.PublicURL)
 	if opts.Ready != nil {
@@ -330,8 +335,24 @@ func bootstrap(ctx context.Context, st *store.Store, cfg config.Config, log *slo
 		return "", err
 	}
 	b := make([]byte, 20)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)), nil
+}
+
+func writeSetupURL(dataDir, publicURL, token string) error {
+	path := filepath.Join(dataDir, setupURLFile)
+	if token == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := os.WriteFile(path, []byte(publicURL+"/setup?token="+token+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 func tlsSetup(cfg config.Config, st *store.Store, log *slog.Logger) (web, mail *tls.Config, mgr *autocert.Manager, err error) {
