@@ -111,6 +111,17 @@ func (m *mxSession) Data(r io.Reader) error {
 		}
 		prepend = append(prepend, v.header(s.opts.Hostname))
 	}
+	if !spam {
+		for _, u := range m.users {
+			if s.d.ShouldClassifySpam(ctx, u, p) {
+				if s.d.ClassifySpam(ctx, p) {
+					spam = true
+					logger = logger.With("spam", "ai")
+				}
+				break
+			}
+		}
+	}
 
 	id := newTraceID()
 	rdns := "unknown"

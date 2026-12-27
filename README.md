@@ -146,9 +146,9 @@ This builds everything and starts a development server:
 | Submission  | localhost:1587          |
 | IMAP        | localhost:1143          |
 
-The log prints a one-time setup link
-(`http://localhost:8080/setup?token=...`). Open it to create the first
-administrator. The mail domain is taken from the administrator's address.
+The one-time setup link is written to `data/setup-url` with owner-only
+permissions; open that URL to create the first administrator. The mail
+domain is taken from the administrator's address.
 
 In this mode:
 
@@ -178,10 +178,13 @@ the second account under **Administration → Users**.
 
    ```sh
    docker compose up -d
-   docker compose logs titomail   # shows the setup link
+   docker compose cp titomail:/data/setup-url ./setup-url
+   cat setup-url
    ```
 
-4. Open the setup link and create the administrator. Then add the
+4. Open the setup link and create the administrator, then securely delete
+   the local `setup-url` file. For unattended production setup, prefer
+   `TITOMAIL_ADMIN_EMAIL` and `TITOMAIL_ADMIN_PASSWORD_FILE` instead. Then add the
    remaining DNS records shown under
    **Administration → Domains → DNS records** (see
    [DNS records](#dns-records)).
@@ -350,6 +353,10 @@ take precedence, and invalid values stop the server at startup.
 | `-disable-outbound` | `TITOMAIL_DISABLE_OUTBOUND` | `false` | Keep remote mail queued |
 | `-queue-max-age` | `TITOMAIL_QUEUE_MAX_AGE` | `120h` | How long to retry before bouncing |
 | `-inbound-auth-checks` | `TITOMAIL_INBOUND_AUTH_CHECKS` | `true` | Verify SPF, DKIM and DMARC |
+| `-spam-ai-endpoint` | `TITOMAIL_SPAM_AI_ENDPOINT` | | Opt in to an OpenAI-compatible AI spam classifier |
+| `-spam-ai-model` | `TITOMAIL_SPAM_AI_MODEL` | | Model name required when an AI endpoint is configured |
+| `-spam-ai-api-key` | `TITOMAIL_SPAM_AI_API_KEY` | | API key (prefer the file option below) |
+| `-spam-ai-api-key-file` | `TITOMAIL_SPAM_AI_API_KEY_FILE` | | Read the AI provider API key from a file |
 | `-admin-email`, `-admin-password` | `TITOMAIL_ADMIN_EMAIL`, `TITOMAIL_ADMIN_PASSWORD` | | Create this administrator on first start |
 | `-admin-password-file` | `TITOMAIL_ADMIN_PASSWORD_FILE` | | Read the administrator password from a file |
 | `-secure-cookies` | `TITOMAIL_SECURE_COOKIES` | `false` | Always mark cookies Secure (automatic with `-https-addr` or an `https://` public URL) |
@@ -362,10 +369,33 @@ take precedence, and invalid values stop the server at startup.
 
 Notes:
 
-- The `-*-password-file` options read a secret from a file, such as a
-  Docker or Kubernetes secret, so that it isn't in the environment or the
-  process list. A final newline is ignored. They can't be combined with the
-  matching `-*-password` option.
+- The `-*-password-file` and `-spam-ai-api-key-file` options read a secret
+  from a file, such as a Docker or Kubernetes secret, keeping it out of the
+  environment and process list. A final newline is ignored. A file option
+  can't be combined with its matching value option.
+- AI spam detection is disabled unless `-spam-ai-endpoint` and
+  `-spam-ai-model` are configured. The endpoint must use HTTPS, except for
+  localhost or a loopback IP (for a local model server). For example:
+
+  ```sh
+  export TITOMAIL_SPAM_AI_ENDPOINT=http://127.0.0.1:11434/v1/chat/completions
+  export TITOMAIL_SPAM_AI_MODEL=your-local-model
+  ```
+
+  When enabled, inbound SMTP mail is classified before delivery. Only the
+  sender address, subject and up to 5,000 characters of plain-text body are
+  sent; raw headers and attachments are not. Configure only a provider you
+  trust with this data. Classification is skipped when every recipient
+  already trusts or blocks the sender, has the sender in contacts, or has
+  a matching `Never Spam` filter. A message is automatically treated as
+  spam only when the model returns a spam verdict with at least 95%
+  confidence. Classifier errors (after at most 3 seconds) and
+  lower-confidence verdicts do not move mail to Junk. Model judgments can
+  be wrong, so check the Junk folder. Trusted senders, contacts, and
+  `Never Spam` filters continue to override spam routing.
+- For interactive CLI commands, prefer the password prompt or standard
+  input over `TITOMAIL_PASSWORD`; environment variables may be visible to
+  other processes running under the same account.
 - `-outbound-tls` applies to delivery straight to MX hosts, not to the
   relay:
   - `opportunistic` encrypts when the receiving server offers STARTTLS,
@@ -373,8 +403,9 @@ Notes:
     as most mail servers do.
   - `require` refuses to deliver without encryption.
   - `verify` also requires a certificate that is valid for the MX host
-    name. Many mail servers don't have one, so mail to them won't be
-    delivered.
+    name. Set `TITOMAIL_OUTBOUND_TLS=verify` when verified TLS is required;
+    many mail servers don't have a valid certificate, so mail to them won't
+    be delivered.
 - Direct delivery is refused when an MX host has only private, loopback or
   link-local addresses, so that DNS records can't point the server at
   internal services. Such mail is retried and eventually bounced.
@@ -475,12 +506,17 @@ they are obtained again.
   the server isn't ready. The Docker image uses it as its `HEALTHCHECK`.
 - Logs go to standard error. `-log-format json` writes one JSON object per
   line for log collectors.
+- Metrics and external error tracking are not built in. Use structured
+  logs and the health endpoints; the project has not yet been validated in
+  production.
 
 ## Security
 
 - Passwords are stored as bcrypt hashes. Sign-in attempts are throttled by
   client network and by account, for the web interface, IMAP and SMTP
   alike.
+- Web and administrator sign-in currently support passwords only; there
+  is no second-factor authentication.
 - Web sessions use `HttpOnly`, `SameSite` cookies and CSRF tokens. Only a
   hash of each session token is stored.
 - HTML email is sanitized and shown in a sandboxed frame. Attachments are
@@ -592,12 +628,21 @@ Not tested yet:
   Calendar, Outlook and Apple Calendar, and subscribing to a secret
   address from them.
 
+## Releases
+
+There are no published releases yet. `make build` embeds the version from
+the latest Git tag (or commit when there is no tag), and the build uses
+`-trimpath`. Record user-facing changes in [CHANGELOG.md](CHANGELOG.md)
+before creating a version tag. Release automation, signed artifacts and
+an SBOM are not yet provided.
+
 Reports and fixes are welcome.
 
 ## Limitations
 
-- Junk detection relies on SPF, DKIM and DMARC results and your filters.
-  There is no content or reputation scoring, and no virus scanning.
+- Without an explicitly configured AI endpoint, junk detection relies on
+  SPF, DKIM, DMARC results, sender preferences and your filters. There is
+  no reputation scoring or virus scanning.
 - There is no POP3, JMAP, CalDAV/CardDAV, Exchange ActiveSync, two-factor
   authentication or single sign-on. Other calendar apps can only subscribe
   to a calendar (read-only) or import it.

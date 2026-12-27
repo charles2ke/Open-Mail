@@ -26,6 +26,7 @@ import (
 
 	"github.com/charles2ke/TitoMail/internal/auth"
 	"github.com/charles2ke/TitoMail/internal/delivery"
+	"github.com/charles2ke/TitoMail/internal/email"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
 
@@ -76,7 +77,7 @@ func selfSignedTLS(t *testing.T) *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 }
 
-func setup(t *testing.T, insecureAuth bool) *env {
+func setup(t *testing.T, insecureAuth bool, classifiers ...delivery.SpamClassifier) *env {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "mail.db"))
@@ -94,7 +95,11 @@ func setup(t *testing.T, insecureAuth bool) *env {
 	if e.bob, err = st.CreateUser(ctx, store.NewUser{Email: "bob@example.test", Password: "battery staple"}); err != nil {
 		t.Fatal(err)
 	}
-	e.d = delivery.New(st, delivery.Options{Hostname: "mx.example.test", Resolver: e.res, DisableOutbound: true})
+	dopts := delivery.Options{Hostname: "mx.example.test", Resolver: e.res, DisableOutbound: true}
+	if len(classifiers) > 0 {
+		dopts.SpamClassifier = classifiers[0]
+	}
+	e.d = delivery.New(st, dopts)
 	srv := New(st, e.d, auth.New(st), Options{Hostname: "mx.example.test", TLSConfig: selfSignedTLS(t),
 		AllowInsecureAuth: insecureAuth, AuthChecks: true})
 	t.Cleanup(func() { srv.Close() })
@@ -195,6 +200,70 @@ func TestMXRecipientChecks(t *testing.T) {
 	if err := transact(e.mx, sasl.NewPlainClient("", "alice@example.test", "correct horse"), "alice@example.test",
 		[]string{"bob@example.test"}, data); err == nil {
 		t.Fatal("AUTH accepted on the MX port")
+	}
+}
+
+type testSpamClassifier struct {
+	calls int
+	err   error
+}
+
+func (c *testSpamClassifier) Classify(_ context.Context, _ *email.Message) (bool, float64, error) {
+	c.calls++
+	if c.err != nil {
+		return false, 0, c.err
+	}
+	return true, 0.99, nil
+}
+
+func TestMXUsesAISpamClassifier(t *testing.T) {
+	classifier := &testSpamClassifier{}
+	e := setup(t, true, classifier)
+	data := message("sender@outside.test", "bob@example.test", "special offer", "")
+	if err := transact(e.mx, nil, "sender@outside.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	if classifier.calls != 1 {
+		t.Fatalf("classifier called %d times, want once", classifier.calls)
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialJunk); len(got) != 1 {
+		t.Fatalf("Junk contains %d messages, want one", len(got))
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 0 {
+		t.Fatalf("Inbox contains %d messages, want none", len(got))
+	}
+}
+
+func TestMXSkipsAISpamForTrustedSender(t *testing.T) {
+	classifier := &testSpamClassifier{}
+	e := setup(t, true, classifier)
+	if err := e.st.SetSenderPref(context.Background(), e.bob.ID, "sender@outside.test", store.SenderTrusted); err != nil {
+		t.Fatal(err)
+	}
+	data := message("sender@outside.test", "bob@example.test", "personal message", "")
+	if err := transact(e.mx, nil, "sender@outside.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	if classifier.calls != 0 {
+		t.Fatalf("classifier called %d times for trusted sender", classifier.calls)
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 1 {
+		t.Fatalf("Inbox contains %d messages, want one", len(got))
+	}
+}
+
+func TestMXAIClassifierFailureFailsOpen(t *testing.T) {
+	classifier := &testSpamClassifier{err: errors.New("unavailable")}
+	e := setup(t, true, classifier)
+	data := message("sender@outside.test", "bob@example.test", "ordinary message", "")
+	if err := transact(e.mx, nil, "sender@outside.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	if classifier.calls != 1 {
+		t.Fatalf("classifier called %d times, want once", classifier.calls)
+	}
+	if got := e.mailbox(t, e.bob, store.SpecialInbox); len(got) != 1 {
+		t.Fatalf("Inbox contains %d messages, want one", len(got))
 	}
 }
 

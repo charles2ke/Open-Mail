@@ -37,6 +37,8 @@ import (
 // DatabaseFile is the name of the SQLite database inside the data directory.
 const DatabaseFile = "titomail.db"
 
+const setupURLFile = "setup-url"
+
 // TrashRetention is how long messages stay in Trash and Junk before they
 // are deleted permanently.
 const TrashRetention = 30 * 24 * time.Hour
@@ -100,6 +102,9 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	if err := writeSetupURL(cfg.DataDir, cfg.PublicURL, setupToken); err != nil {
+		return fmt.Errorf("preparing private setup URL: %w", err)
+	}
 
 	webTLS, mailTLS, acmeMgr, err := tlsSetup(cfg, st, log)
 	if err != nil {
@@ -116,6 +121,9 @@ func Run(ctx context.Context, opts Options) error {
 		Resolver:        opts.Resolver,
 		Dial:            opts.Dial,
 		Logger:          log.With("service", "delivery"),
+	}
+	if cfg.SpamAIEndpoint != "" {
+		dopts.SpamClassifier = delivery.NewOpenAISpamClassifier(cfg.SpamAIEndpoint, cfg.SpamAIModel, cfg.SpamAIAPIKey)
 	}
 	if cfg.RelayHost != "" {
 		dopts.Relay = &delivery.Relay{Host: cfg.RelayHost, Port: cfg.RelayPort, Username: cfg.RelayUsername,
@@ -252,7 +260,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if setupToken != "" {
 		log.Warn("no accounts exist yet: open the setup page to create the first administrator",
-			"url", cfg.PublicURL+"/setup?token="+setupToken)
+			"file", filepath.Join(cfg.DataDir, setupURLFile))
 	}
 	log.Info("TitoMail started", "version", opts.Version, "hostname", cfg.Hostname, "url", cfg.PublicURL)
 	if opts.Ready != nil {
@@ -330,8 +338,39 @@ func bootstrap(ctx context.Context, st *store.Store, cfg config.Config, log *slo
 		return "", err
 	}
 	b := make([]byte, 20)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)), nil
+}
+
+func writeSetupURL(dataDir, publicURL, token string) error {
+	path := filepath.Join(dataDir, setupURLFile)
+	if token == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	f, err := os.CreateTemp(dataDir, "."+setupURLFile+"-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	defer func() {
+		f.Close()
+		os.Remove(tmpPath)
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte(publicURL + "/setup?token=" + token + "\n")); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func tlsSetup(cfg config.Config, st *store.Store, log *slog.Logger) (web, mail *tls.Config, mgr *autocert.Manager, err error) {

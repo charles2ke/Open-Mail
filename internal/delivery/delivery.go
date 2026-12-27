@@ -61,6 +61,9 @@ type Options struct {
 	Relay *Relay
 	// RelayTLSConfig overrides the TLS configuration used to verify the relay.
 	RelayTLSConfig *tls.Config
+	// SpamClassifier is optional. Configure it only when the server
+	// administrator explicitly enables an external or self-hosted classifier.
+	SpamClassifier SpamClassifier
 	Resolver       Resolver
 	// Dial opens outbound connections. Defaults to a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -125,6 +128,44 @@ func New(st *store.Store, opts Options) *Deliverer {
 // Resolver returns the DNS resolver in use.
 func (d *Deliverer) Resolver() Resolver { return d.res }
 
+// ClassifySpam returns true only for a high-confidence AI spam verdict.
+// Errors are logged without message content and fail open.
+func (d *Deliverer) ClassifySpam(ctx context.Context, msg *email.Message) bool {
+	if d.opts.SpamClassifier == nil {
+		return false
+	}
+	classifyCtx, cancel := context.WithTimeout(ctx, aiSpamRequestTimeout)
+	defer cancel()
+	spam, confidence, err := d.opts.SpamClassifier.Classify(classifyCtx, msg)
+	if err != nil {
+		d.log.Warn("AI spam classification unavailable")
+		return false
+	}
+	return spam && confidence >= aiSpamConfidenceThreshold
+}
+
+// ShouldClassifySpam reports whether user-specific rules leave this message
+// eligible for AI classification.
+func (d *Deliverer) ShouldClassifySpam(ctx context.Context, u *store.User, msg *email.Message) bool {
+	from := msg.PrimaryFrom().Address
+	pref := d.st.GetSenderPref(ctx, u.ID, from)
+	if pref == store.SenderTrusted || pref == store.SenderBlocked ||
+		(from != "" && d.st.IsContact(ctx, u.ID, from)) {
+		return false
+	}
+	filters, err := d.st.ListFilters(ctx, u.ID)
+	if err != nil {
+		d.log.Warn("checking AI spam filter overrides failed")
+		return false
+	}
+	for _, f := range filters {
+		if f.Enabled && f.Actions.NeverSpam && f.Criteria.Matches(msg) {
+			return false
+		}
+	}
+	return true
+}
+
 // ResolveRecipient finds the local user that receives mail for addr. Mail
 // to postmaster@ and abuse@ any local domain goes to the first
 // administrator unless an explicit alias exists.
@@ -179,8 +220,9 @@ func (d *Deliverer) DeliverLocal(ctx context.Context, u *store.User, in *Inbound
 	if from != "" {
 		pref = d.st.GetSenderPref(ctx, u.ID, from)
 	}
+	trustedSender := pref == store.SenderTrusted || (from != "" && d.st.IsContact(ctx, u.ID, from))
 	spam := in.Spam
-	if spam && (pref == store.SenderTrusted || (from != "" && d.st.IsContact(ctx, u.ID, from))) {
+	if spam && trustedSender {
 		spam = false
 	}
 

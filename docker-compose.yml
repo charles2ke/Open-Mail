@@ -3,8 +3,8 @@
 # 1. Replace mail.example.com and postmaster@example.com below.
 # 2. Point DNS at this host (see "DNS records" in README.md) and open the
 #    ports listed under "ports".
-# 3. docker compose up -d, then open the setup link from
-#    "docker compose logs titomail" (or set the TITOMAIL_ADMIN_* variables).
+# 3. docker compose up -d. If no administrator is configured, copy the
+#    private setup link from /data/setup-url (or set TITOMAIL_ADMIN_*).
 services:
   titomail:
     build: .

@@ -118,7 +118,7 @@ export function SetupPage({ info, onSignedIn }: { info: SessionInfo; onSignedIn:
           <label className="field">
             <span>Setup token</span>
             <input value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" spellCheck={false} required autoFocus />
-            <span className="muted small">Copy it from the server log, or open the setup link printed there.</span>
+            <span className="muted small">Open the setup link from the <code>setup-url</code> file in the server's data directory.</span>
           </label>
         )}
         <label className="field">

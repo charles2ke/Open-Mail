@@ -57,12 +57,16 @@ func TestLoadSecretFiles(t *testing.T) {
 		return p
 	}
 	t.Setenv("TITOMAIL_ADMIN_PASSWORD_FILE", write("admin", "admin secret\n"))
+	t.Setenv("TITOMAIL_SPAM_AI_API_KEY_FILE", write("spam-ai", "classifier secret\n"))
+	t.Setenv("TITOMAIL_SPAM_AI_ENDPOINT", "https://ai.example.test/v1/chat/completions")
+	t.Setenv("TITOMAIL_SPAM_AI_MODEL", "mail-filter")
 	cfg, err := Load([]string{"-relay-password-file", write("relay", "relay secret\r\n")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AdminPassword != "admin secret" || cfg.RelayPassword != "relay secret" {
-		t.Errorf("passwords %q and %q, want the file contents without the final newline", cfg.AdminPassword, cfg.RelayPassword)
+	if cfg.AdminPassword != "admin secret" || cfg.RelayPassword != "relay secret" || cfg.SpamAIAPIKey != "classifier secret" {
+		t.Errorf("loaded passwords %q, %q and %q, want file contents without the final newline",
+			cfg.AdminPassword, cfg.RelayPassword, cfg.SpamAIAPIKey)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("validating again: %v", err)
@@ -79,6 +83,43 @@ func TestLoadSecretFiles(t *testing.T) {
 		if _, err := Load(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Load(%q) = %v, want an error containing %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+func TestLoadSpamAIConfiguration(t *testing.T) {
+	cfg, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test/v1/chat/completions", "-spam-ai-model", "mail-filter"})
+	if err != nil || cfg.SpamAIEndpoint == "" || cfg.SpamAIModel != "mail-filter" {
+		t.Fatalf("valid AI spam configuration: %+v, %v", cfg, err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "http://ai.example.test/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err == nil {
+		t.Fatal("accepted a non-loopback HTTP AI endpoint")
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "http://127.0.0.1:11434/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err != nil {
+		t.Fatalf("rejected loopback HTTP endpoint: %v", err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "http://[::1]:11434/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err != nil {
+		t.Fatalf("rejected IPv6 loopback HTTP endpoint: %v", err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://user@ai.example.test/v1/chat/completions", "-spam-ai-model", "mail-filter"}); err == nil {
+		t.Fatal("accepted credentials in the AI endpoint URL")
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test/v1/chat/completions"}); err == nil {
+		t.Fatal("accepted an AI endpoint without a model")
+	}
+	if _, err := Load([]string{"-spam-ai-model", "mail-filter"}); err == nil {
+		t.Fatal("accepted a model without an AI endpoint")
+	}
+	keyFile := filepath.Join(t.TempDir(), "spam-ai-key")
+	if err := os.WriteFile(keyFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test", "-spam-ai-model", "m",
+		"-spam-ai-api-key", "key", "-spam-ai-api-key-file", keyFile}); err == nil {
+		t.Fatal("accepted both AI API key options")
+	}
+	if _, err := Load([]string{"-spam-ai-endpoint", "https://ai.example.test", "-spam-ai-model", "m",
+		"-spam-ai-api-key-file", filepath.Join(t.TempDir(), "missing")}); err == nil {
+		t.Fatal("accepted a missing AI API key file")
 	}
 }
 

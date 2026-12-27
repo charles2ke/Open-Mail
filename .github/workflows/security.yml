@@ -28,10 +28,13 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Scan Go code with govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Audit the web interface's runtime packages
         working-directory: web
         run: npm audit --omit=dev --audit-level=moderate
+      - name: Audit end-to-end test dependencies
+        working-directory: e2e
+        run: npm audit --audit-level=moderate
 
   codeql:
     name: CodeQL (${{ matrix.language }})

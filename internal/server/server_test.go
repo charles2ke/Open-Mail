@@ -666,7 +666,7 @@ func TestRunEndToEnd(t *testing.T) {
 }
 
 // TestRunFirstStartSetup covers the first start without a configured
-// administrator: the log shows a one-time setup link.
+// administrator: a private file contains the one-time setup link.
 func TestRunFirstStartSetup(t *testing.T) {
 	cfg := config.Default()
 	cfg.Hostname = testHost
@@ -686,12 +686,26 @@ func TestRunFirstStartSetup(t *testing.T) {
 	if len(srv.addrs) != 1 {
 		t.Fatalf("listeners: %v", srv.addrs)
 	}
-	m := regexp.MustCompile(`/setup\?token=([a-z2-7]+)`).FindStringSubmatch(srv.logs.String())
+	setupURL, err := os.ReadFile(filepath.Join(cfg.DataDir, setupURLFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`/setup\?token=([a-z2-7]+)`).FindStringSubmatch(string(setupURL))
 	if m == nil {
-		t.Fatal("the log has no setup link")
+		t.Fatalf("setup URL file has no setup link: %q", setupURL)
+	}
+	info, err := os.Stat(filepath.Join(cfg.DataDir, setupURLFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("setup URL permissions: %o, want 600", info.Mode().Perm())
+	}
+	if strings.Contains(srv.logs.String(), m[1]) {
+		t.Error("setup token was written to the server log")
 	}
 	c := newWebClient(t, "http://"+srv.addrs["http"], nil)
-	var info struct {
+	var sessionInfo struct {
 		Authenticated bool `json:"authenticated"`
 		SetupRequired bool `json:"setup_required"`
 		User          *struct {
@@ -699,17 +713,57 @@ func TestRunFirstStartSetup(t *testing.T) {
 			IsAdmin bool   `json:"is_admin"`
 		} `json:"user"`
 	}
-	c.must("GET", "/api/session", nil, &info)
-	if info.Authenticated || !info.SetupRequired {
-		t.Fatalf("session before setup: %+v", info)
+	c.must("GET", "/api/session", nil, &sessionInfo)
+	if sessionInfo.Authenticated || !sessionInfo.SetupRequired {
+		t.Fatalf("session before setup: %+v", sessionInfo)
 	}
 	c.must("POST", "/api/setup", map[string]string{"token": m[1], "email": adminAddr, "password": adminPassword,
-		"display_name": "Admin"}, &info)
-	if !info.Authenticated || info.User == nil || info.User.Email != adminAddr || !info.User.IsAdmin {
-		t.Fatalf("session after setup: %+v", info)
+		"display_name": "Admin"}, &sessionInfo)
+	if !sessionInfo.Authenticated || sessionInfo.User == nil || sessionInfo.User.Email != adminAddr || !sessionInfo.User.IsAdmin {
+		t.Fatalf("session after setup: %+v", sessionInfo)
 	}
 	if _, err := srv.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestWriteSetupURLReplacesPrivately(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, setupURLFile)
+	oldContents := []byte("old setup link\n")
+	if err := os.WriteFile(path, oldContents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldFile, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFile.Close()
+
+	const publicURL, token = "https://mail.example.test", "new-token"
+	if err := writeSetupURL(dir, publicURL, token); err != nil {
+		t.Fatal(err)
+	}
+	gotOldContents, err := io.ReadAll(oldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotOldContents, oldContents) {
+		t.Errorf("previously opened file contents: %q, want %q", gotOldContents, oldContents)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := publicURL + "/setup?token=" + token + "\n"; string(got) != want {
+		t.Errorf("setup URL file contents: %q, want %q", got, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("setup URL permissions: %o, want 600", info.Mode().Perm())
 	}
 }
 
