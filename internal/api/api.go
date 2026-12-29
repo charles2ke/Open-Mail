@@ -47,6 +47,9 @@ type Options struct {
 	SessionLifetime, SessionIdleTimeout time.Duration
 	MaxUploadBytes                      int64
 	MaxMessageBytes                     int64
+	// AllowInsecureAuth lets calendar and contacts apps sign in without
+	// HTTPS.
+	AllowInsecureAuth bool
 	// SetupToken enables first-run setup when no users exist yet.
 	SetupToken string
 	// TLS reports whether the mail ports offer TLS.
@@ -463,6 +466,7 @@ func (a *API) routes() {
 	a.handleAdmin("GET /api/admin/audit", a.adminAudit)
 
 	a.calendarRoutes()
+	a.davRoutes()
 	a.secureRoutes()
 	a.twoFactorRoutes()
 

@@ -673,7 +673,7 @@ func instanceOf(r *http.Request, row *store.CalendarEvent) (time.Time, error) {
 		return time.Time{}, badRequest("instance must be a time like 2006-01-02T15:04:05Z")
 	}
 	t = t.UTC()
-	if !slices.ContainsFunc(row.Instances(t, t.Add(time.Second), 1000), t.Equal) {
+	if !occursAt(row, t) {
 		return time.Time{}, errStatus(http.StatusNotFound, "the event does not take place then")
 	}
 	return t, nil
@@ -690,6 +690,11 @@ func (a *API) seriesOf(ctx context.Context, row *store.CalendarEvent) ([]*store.
 		return rows, rows[0], nil
 	}
 	return rows, nil, nil
+}
+
+// occursAt reports whether an instance of the series starts at t.
+func occursAt(row *store.CalendarEvent, t time.Time) bool {
+	return slices.ContainsFunc(row.Instances(t, t.Add(time.Second), 1000), t.Equal)
 }
 
 // overrideOf returns the changed instance among rows, or nil.

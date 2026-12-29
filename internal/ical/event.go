@@ -48,6 +48,11 @@ type Event struct {
 	Comment      string
 	Stamp        time.Time
 	URL          string
+	// Source is the component a parsed event comes from.
+	Source *Component
+	// Extra holds further properties and components, such as alarms, to
+	// encode with the event.
+	Extra *Component
 }
 
 // Calendar is a VCALENDAR with its events.
@@ -153,6 +158,7 @@ func parseAttendee(p *Prop) (Attendee, bool) {
 
 func parseEvent(c *Component, r *resolver) *Event {
 	e := &Event{
+		Source:      c,
 		UID:         strings.TrimSpace(c.Text("UID")),
 		Summary:     strings.TrimSpace(c.Text("SUMMARY")),
 		Description: strings.TrimSpace(c.Text("DESCRIPTION")),
@@ -413,6 +419,10 @@ func (e *Event) Component() *Component {
 	}
 	if e.URL != "" {
 		c.Add("URL", e.URL)
+	}
+	if e.Extra != nil {
+		c.Props = append(c.Props, e.Extra.Props...)
+		c.Children = append(c.Children, e.Extra.Children...)
 	}
 	return c
 }

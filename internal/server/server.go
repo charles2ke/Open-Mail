@@ -224,6 +224,7 @@ func Run(ctx context.Context, opts Options) error {
 		SessionIdleTimeout: cfg.SessionIdleTimeout,
 		MaxUploadBytes:     cfg.MaxUploadBytes,
 		MaxMessageBytes:    cfg.MaxMessageBytes,
+		AllowInsecureAuth:  cfg.AllowInsecureAuth,
 		SetupToken:         setupToken,
 		TLS:                mailTLS != nil,
 		IMAPPort:           ports["imap"],

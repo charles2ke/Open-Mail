@@ -1330,6 +1330,8 @@ function AppsTab() {
     );
   };
 
+  const davAddress = `${location.origin}/dav/`;
+
   if (q.isPending) return <Spinner />;
   if (q.isError) return <div className="error-text">{q.error.message}</div>;
   return (
@@ -1361,6 +1363,17 @@ function AppsTab() {
             </p>
           )}
         </>
+      )}
+      <h3>Calendar and contacts (CalDAV and CardDAV)</h3>
+      <p>
+        Sync your calendars and contacts with your phone or computer. Add a CalDAV account and a CardDAV account with this address, the
+        username above and an app password. Changes sync both ways.
+      </p>
+      <Row title="Address">
+        <code>{davAddress}</code> <CopyButton text={davAddress} />
+      </Row>
+      {location.protocol !== "https:" && (
+        <p className="muted small">Calendar and contacts sync needs HTTPS unless your administrator allows insecure sign-in.</p>
       )}
       <p className="muted small">
         Apps that support automatic setup (such as Thunderbird) read{" "}

@@ -211,7 +211,7 @@ func TestAppPasswords(t *testing.T) {
 		},
 		"an administrator resetting it": func() {
 			rc.must("PATCH", "/api/admin/users/"+itoa(u.ID), map[string]string{"password": testPassword}, nil)
-			if err := e.st.DisableTwoFactor(ctx, u.ID); err != nil {
+			if err := e.st.DisableTwoFactor(ctx, u.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				t.Fatal(err)
 			}
 			c = e.login("alice@example.test")

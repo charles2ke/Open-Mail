@@ -506,7 +506,8 @@ func TestScheduledQueueMigration(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	u := newTestUser(t, s, "me@example.com")
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE two_factor; DROP TABLE recovery_codes; DROP TABLE app_passwords;
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER dav_contact_insert; DROP TRIGGER dav_contact_update; DROP TRIGGER dav_contact_delete;
+		DROP TABLE dav_cards; DROP TABLE dav_events; DROP TABLE dav_clock; DROP TABLE two_factor; DROP TABLE recovery_codes; DROP TABLE app_passwords;
 		DROP TABLE secure_messages; DROP TABLE event_attendees; DROP TABLE calendar_events; DROP TABLE calendar_shares; DROP TABLE calendars;
 		ALTER TABLE queue DROP COLUMN secure; ALTER TABLE queue DROP COLUMN from_verified;
 		DROP TABLE audit_log; ALTER TABLE queue DROP COLUMN spam; ALTER TABLE queue DROP COLUMN sender_verified;

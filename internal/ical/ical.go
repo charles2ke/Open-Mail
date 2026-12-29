@@ -1,6 +1,7 @@
 // Package ical reads and writes the parts of iCalendar (RFC 5545) and of
 // its e-mail transport iMIP (RFC 5546, RFC 6047) that TitoMail's calendar
 // uses: events with time zones, recurrence rules, organizers and attendees.
+// It also reads and changes vCards, which use the same content lines.
 package ical
 
 import (
