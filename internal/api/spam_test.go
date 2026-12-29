@@ -31,32 +31,36 @@ func TestSpamFilterAPI(t *testing.T) {
 	}
 	c := e.login("me@example.com")
 	var v spamFilterView
-	c.must("GET", "/api/spam", nil, &v, 200)
+	c.must("GET", "/api/spam", nil, &v)
 	if v.Spam != 0 || v.Ready || !v.Enabled {
 		t.Errorf("untrained: %+v", v)
 	}
 	// Unread mail in the inbox isn't an example of good mail.
 	for range 2 {
-		c.must("POST", "/api/spam/train", nil, &v, 200)
+		c.must("POST", "/api/spam/train", nil, &v)
 		if v.Spam != 12 || v.Ham != 11 || !v.Ready {
 			t.Errorf("trained: %+v", v)
 		}
 	}
-	c.must("DELETE", "/api/spam", nil, &v, 200)
+	c.must("DELETE", "/api/spam", nil, &v)
 	if v.Spam != 0 || v.Ham != 0 || v.Ready {
 		t.Errorf("reset: %+v", v)
 	}
-	c.must("PUT", "/api/admin/spam", store.SpamSettings{Enabled: true, Threshold: 7}, nil, 403)
+	if code := c.do("PUT", "/api/admin/spam", store.SpamSettings{Enabled: true, Threshold: 7}, nil); code != 403 {
+		t.Errorf("status %d, want 403", code)
+	}
 
 	a := e.login("admin@example.com")
 	var set store.SpamSettings
-	a.must("GET", "/api/admin/spam", nil, &set, 200)
+	a.must("GET", "/api/admin/spam", nil, &set)
 	if !set.Enabled || set.Threshold != 5 {
 		t.Errorf("defaults: %+v", set)
 	}
-	a.must("PUT", "/api/admin/spam", store.SpamSettings{Enabled: true, Threshold: 21}, nil, 400)
-	a.must("PUT", "/api/admin/spam", store.SpamSettings{Enabled: false, Threshold: 7.5}, nil, 200)
-	a.must("GET", "/api/admin/spam", nil, &set, 200)
+	if code := a.do("PUT", "/api/admin/spam", store.SpamSettings{Enabled: true, Threshold: 21}, nil); code != 400 {
+		t.Errorf("status %d, want 400", code)
+	}
+	a.must("PUT", "/api/admin/spam", store.SpamSettings{Enabled: false, Threshold: 7.5}, nil)
+	a.must("GET", "/api/admin/spam", nil, &set)
 	if set.Enabled || set.Threshold != 7.5 {
 		t.Errorf("saved: %+v", set)
 	}

@@ -72,13 +72,18 @@ type env struct {
 
 func newEnv(t *testing.T, opts Options) *env {
 	t.Helper()
+	return newEnvScanner(t, opts, nil)
+}
+
+func newEnvScanner(t *testing.T, opts Options, scanner delivery.VirusScanner) *env {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	res := &fakeResolver{mx: map[string][]*net.MX{}, txt: map[string][]string{}}
-	d := delivery.New(st, delivery.Options{Hostname: testHost, DisableOutbound: true, Resolver: res})
+	d := delivery.New(st, delivery.Options{Hostname: testHost, DisableOutbound: true, Resolver: res, VirusScanner: scanner})
 	hub := events.New(st)
 	t.Cleanup(hub.Close)
 	opts.Hostname = testHost

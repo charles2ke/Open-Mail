@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/charles2ke/TitoMail/internal/email"
+	"github.com/charles2ke/TitoMail/internal/virus"
 )
 
 // Config holds the runtime configuration for all TitoMail services.
@@ -78,6 +79,10 @@ type Config struct {
 	// messages received from the internet.
 	InboundAuthChecks bool
 
+	// ClamdAddr is the clamd server that scans messages for malware:
+	// unix:/path or host:port. VirusFailOpen accepts mail while it is down.
+	ClamdAddr     string
+	VirusFailOpen bool
 	// SpamBlocklists are DNS blocklist zones, separated by commas.
 	SpamBlocklists string
 	// SpamAIEndpoint is an explicitly configured OpenAI-compatible chat
@@ -216,6 +221,8 @@ func Register(fs *flag.FlagSet, cfg *Config) {
 	boolean(&cfg.DisableOutbound, "disable-outbound", "TITOMAIL_DISABLE_OUTBOUND", "keep remote mail queued instead of delivering it")
 	duration(&cfg.QueueMaxAge, "queue-max-age", "TITOMAIL_QUEUE_MAX_AGE", "how long to retry outbound delivery before bouncing")
 	boolean(&cfg.InboundAuthChecks, "inbound-auth-checks", "TITOMAIL_INBOUND_AUTH_CHECKS", "verify SPF/DKIM/DMARC on inbound mail")
+	str(&cfg.ClamdAddr, "clamd-addr", "TITOMAIL_CLAMD_ADDR", "ClamAV daemon that scans mail for viruses: unix:/path/to/socket or host:port")
+	boolean(&cfg.VirusFailOpen, "virus-fail-open", "TITOMAIL_VIRUS_FAIL_OPEN", "accept mail unscanned while the virus scanner is unavailable, instead of deferring it")
 	str(&cfg.SpamBlocklists, "spam-blocklists", "TITOMAIL_SPAM_BLOCKLISTS", "comma-separated DNS blocklist zones to check sending servers against, e.g. zen.spamhaus.org")
 	str(&cfg.SpamAIEndpoint, "spam-ai-endpoint", "TITOMAIL_SPAM_AI_ENDPOINT", "OpenAI-compatible chat completions URL for opt-in AI spam classification")
 	str(&cfg.SpamAIModel, "spam-ai-model", "TITOMAIL_SPAM_AI_MODEL", "model name for AI spam classification")
@@ -277,6 +284,11 @@ func (c *Config) Validate() error {
 	case "opportunistic", "require", "verify":
 	default:
 		errs = append(errs, fmt.Errorf("outbound-tls must be opportunistic, require or verify (got %q)", c.OutboundTLS))
+	}
+	if c.ClamdAddr != "" {
+		if _, err := virus.NewClamd(c.ClamdAddr); err != nil {
+			return fmt.Errorf("clamd-addr: %w", err)
+		}
 	}
 	for _, z := range c.SpamBlocklistZones() {
 		if !email.ValidAddress("x@" + z) {

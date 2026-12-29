@@ -64,6 +64,10 @@ type Options struct {
 	// SpamClassifier is optional. Configure it only when the server
 	// administrator explicitly enables an external or self-hosted classifier.
 	SpamClassifier SpamClassifier
+	// VirusScanner is optional. VirusFailOpen accepts mail unscanned while
+	// the scanner doesn't work.
+	VirusScanner  VirusScanner
+	VirusFailOpen bool
 	// Blocklists are the zones of DNS blocklists to check senders against.
 	Blocklists []string
 	Resolver   Resolver

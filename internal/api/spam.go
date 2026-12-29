@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/charles2ke/TitoMail/internal/spam"
 	"github.com/charles2ke/TitoMail/internal/store"
@@ -14,6 +15,9 @@ func (a *API) spamRoutes() {
 	a.handle("DELETE /api/spam", a.resetSpamFilter)
 	a.handleAdmin("GET /api/admin/spam", a.adminGetSpam)
 	a.handleAdmin("PUT /api/admin/spam", a.adminSetSpam)
+	a.handleAdmin("GET /api/admin/quarantine", a.adminQuarantine)
+	a.handleAdmin("POST /api/admin/quarantine/{id}/release", a.adminReleaseQuarantined)
+	a.handleAdmin("DELETE /api/admin/quarantine/{id}", a.adminDeleteQuarantined)
 }
 
 type spamFilterView struct {
@@ -88,4 +92,42 @@ func (a *API) adminSetSpam(w http.ResponseWriter, r *http.Request, c *reqCtx) er
 	}
 	a.audit(r, c.user.Email, "spam.settings", "", detail)
 	return ok(w, set)
+}
+
+// maxQuarantineList is how many quarantined messages are shown.
+const maxQuarantineList = 500
+
+func (a *API) adminQuarantine(w http.ResponseWriter, r *http.Request, _ *reqCtx) error {
+	list, err := a.st.ListQuarantine(r.Context(), maxQuarantineList)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"scanner": a.d.ScansViruses(), "messages": list})
+}
+
+func (a *API) adminReleaseQuarantined(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	q, err := a.st.ReleaseQuarantined(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	a.d.Kick()
+	a.audit(r, c.user.Email, "quarantine.release", strings.Join(q.Recipients, ", "), q.Virus)
+	return ok(w, map[string]bool{"ok": true})
+}
+
+func (a *API) adminDeleteQuarantined(w http.ResponseWriter, r *http.Request, c *reqCtx) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	q, err := a.st.DeleteQuarantined(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	a.audit(r, c.user.Email, "quarantine.delete", strings.Join(q.Recipients, ", "), q.Virus)
+	return ok(w, map[string]bool{"ok": true})
 }

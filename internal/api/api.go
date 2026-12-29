@@ -313,6 +313,7 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var he *httpError
 	var ve *store.ValidationError
 	var mbe *http.MaxBytesError
+	var infected *delivery.VirusError
 	switch {
 	case errors.As(err, &he):
 		writeError(w, he.status, he.msg)
@@ -332,6 +333,10 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrThrottled):
 		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, delivery.ErrVirusScan):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.As(err, &infected):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, delivery.ErrNoRecipients):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:

@@ -12,6 +12,7 @@ import (
 	"github.com/emersion/go-smtp"
 
 	"github.com/charles2ke/TitoMail/internal/auth"
+	"github.com/charles2ke/TitoMail/internal/delivery"
 	"github.com/charles2ke/TitoMail/internal/email"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
@@ -176,6 +177,9 @@ func (ss *subSession) Data(r io.Reader) error {
 		return strings.EqualFold(f.name, "Bcc") || strings.EqualFold(f.name, "Authentication-Results")
 	})
 	id, err := s.d.Submit(ctx, ss.user, ss.from, ss.rcpts, final, p)
+	if v := (*delivery.VirusError)(nil); errors.As(err, &v) {
+		return smtpErr(550, smtp.EnhancedCode{5, 7, 1}, "Message rejected: it contains malware ("+v.Name+")")
+	}
 	if err != nil {
 		s.log.Error("queueing submitted message failed", "user", ss.user.Email, "err", err)
 		return errTempFailure

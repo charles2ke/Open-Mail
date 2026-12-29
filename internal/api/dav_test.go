@@ -79,7 +79,7 @@ func (c *davClient) sync(coll, token string) (changed, gone []string, next strin
 		`</sync-token><sync-level>1</sync-level><prop><getetag/></prop></sync-collection>`)
 	for _, r := range strings.Split(out, "</D:response>") {
 		if m := reHref.FindStringSubmatch(r); m != nil {
-			if strings.Contains(r, "404") {
+			if strings.Contains(r, " 404 ") {
 				gone = append(gone, m[1])
 			} else {
 				changed = append(changed, m[1])

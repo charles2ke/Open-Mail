@@ -79,6 +79,15 @@ func selfSignedTLS(t *testing.T) *tls.Config {
 
 func setup(t *testing.T, insecureAuth bool, classifiers ...delivery.SpamClassifier) *env {
 	t.Helper()
+	var dopts delivery.Options
+	if len(classifiers) > 0 {
+		dopts.SpamClassifier = classifiers[0]
+	}
+	return setupDelivery(t, insecureAuth, dopts)
+}
+
+func setupDelivery(t *testing.T, insecureAuth bool, dopts delivery.Options) *env {
+	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "mail.db"))
 	if err != nil {
@@ -95,10 +104,7 @@ func setup(t *testing.T, insecureAuth bool, classifiers ...delivery.SpamClassifi
 	if e.bob, err = st.CreateUser(ctx, store.NewUser{Email: "bob@example.test", Password: "battery staple"}); err != nil {
 		t.Fatal(err)
 	}
-	dopts := delivery.Options{Hostname: "mx.example.test", Resolver: e.res, DisableOutbound: true}
-	if len(classifiers) > 0 {
-		dopts.SpamClassifier = classifiers[0]
-	}
+	dopts.Hostname, dopts.Resolver, dopts.DisableOutbound = "mx.example.test", e.res, true
 	e.d = delivery.New(st, dopts)
 	srv := New(st, e.d, auth.New(st), Options{Hostname: "mx.example.test", TLSConfig: selfSignedTLS(t),
 		AllowInsecureAuth: insecureAuth, AuthChecks: true})

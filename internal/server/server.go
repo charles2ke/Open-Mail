@@ -32,6 +32,7 @@ import (
 	"github.com/charles2ke/TitoMail/internal/imapd"
 	"github.com/charles2ke/TitoMail/internal/smtpd"
 	"github.com/charles2ke/TitoMail/internal/store"
+	"github.com/charles2ke/TitoMail/internal/virus"
 )
 
 // DatabaseFile is the name of the SQLite database inside the data directory.
@@ -125,6 +126,13 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if cfg.SpamAIEndpoint != "" {
 		dopts.SpamClassifier = delivery.NewOpenAISpamClassifier(cfg.SpamAIEndpoint, cfg.SpamAIModel, cfg.SpamAIAPIKey)
+	}
+	if cfg.ClamdAddr != "" {
+		scanner, err := virus.NewClamd(cfg.ClamdAddr)
+		if err != nil {
+			return fmt.Errorf("clamd-addr: %w", err)
+		}
+		dopts.VirusScanner, dopts.VirusFailOpen = scanner, cfg.VirusFailOpen
 	}
 	if cfg.RelayHost != "" {
 		dopts.Relay = &delivery.Relay{Host: cfg.RelayHost, Port: cfg.RelayPort, Username: cfg.RelayUsername,

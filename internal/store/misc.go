@@ -533,6 +533,9 @@ func (s *Store) Cleanup(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM secure_messages WHERE expires_at <= ?`, now.Unix()); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM quarantine WHERE created_at < ?`, now.Add(-QuarantineRetention).Unix()); err != nil {
+			return err
+		}
 		if err := pruneSpamTokensTx(ctx, tx, maxSpamTokens); err != nil {
 			return err
 		}
