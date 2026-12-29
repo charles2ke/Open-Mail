@@ -1,7 +1,7 @@
 # Open-Mail
 
-**Host email and calendars for your own domains.** Open-Mail packages the mail
-server, webmail and calendar in one Go binary. It stores mail and calendar
+**Host email and calendars for your own domains.** Open-Mail (formerly TitoMail)
+packages the mail server, webmail and calendar in one Go binary. It stores mail and calendar
 data in SQLite, so you don't need a separate database server.
 
 [Try the browser demo](https://charles2ke.github.io/Open-Mail/demo/) ·
