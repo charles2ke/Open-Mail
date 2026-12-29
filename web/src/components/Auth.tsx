@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Mail } from "lucide-react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { useLocation } from "../router";
 import type { SessionInfo } from "../types";
 
@@ -29,6 +29,8 @@ export function AuthCard({ title, subtitle, children }: { title: string; subtitl
 export function LoginPage({ info, onSignedIn }: { info: SessionInfo; onSignedIn: (s: SessionInfo) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  // Null until the server asks for the second factor.
+  const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -37,12 +39,61 @@ export function LoginPage({ info, onSignedIn }: { info: SessionInfo; onSignedIn:
     setError("");
     setBusy(true);
     try {
-      onSignedIn(await api.login(email.trim(), password));
+      onSignedIn(await api.login(email.trim(), password, code?.trim()));
     } catch (err) {
-      setError(errorMessage(err));
+      if (err instanceof ApiError && err.twoFactorRequired) {
+        // Being asked for the code the first time is no error.
+        if (code !== null) setError(errorMessage(err));
+        setCode("");
+      } else {
+        setError(errorMessage(err));
+        if (err instanceof ApiError && err.status === 401) setCode(null);
+      }
       setBusy(false);
     }
   };
+
+  if (code !== null) {
+    return (
+      <AuthCard title="Enter your code" subtitle={`for ${email.trim()}`}>
+        <form className="stack" onSubmit={submit}>
+          <label className="field">
+            <span>Authentication code</span>
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              autoComplete="one-time-code"
+              autoCapitalize="off"
+              spellCheck={false}
+              maxLength={32}
+              required
+              autoFocus
+            />
+          </label>
+          <p className="muted small">Open your authenticator app, or enter one of your recovery codes.</p>
+          {error && (
+            <div className="error-text" role="alert">
+              {error}
+            </div>
+          )}
+          <button className="btn primary block" type="submit" disabled={busy}>
+            {busy ? "Signing in…" : "Sign in"}
+          </button>
+          <button
+            className="btn block"
+            type="button"
+            onClick={() => {
+              setCode(null);
+              setPassword("");
+              setError("");
+            }}
+          >
+            Back
+          </button>
+        </form>
+      </AuthCard>
+    );
+  }
 
   return (
     <AuthCard title="Sign in" subtitle={info.hostname ? `to ${info.hostname}` : undefined}>

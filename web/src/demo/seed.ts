@@ -65,6 +65,7 @@ export function seed() {
     quota_bytes: 5 * 1024 ** 3,
     created_at: iso(ago((400 - id * 30) * DAY)),
     used_bytes: used,
+    two_factor: false,
   });
   db.users = [
     db.user,

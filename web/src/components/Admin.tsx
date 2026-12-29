@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Globe, LogOut, Pencil, Plus, RefreshCw, RotateCw, ScrollText, Search, Send, ShieldCheck, Trash2, Users } from "lucide-react";
+import { Globe, KeyRound, LogOut, Pencil, Plus, RefreshCw, RotateCw, ScrollText, Search, Send, ShieldCheck, Trash2, Users } from "lucide-react";
 import { api } from "../api";
 import { useDebounced } from "../hooks";
 import { Link } from "../router";
@@ -430,6 +430,23 @@ function UsersTab() {
     }
   };
 
+  const resetTwoFactor = async (u: User) => {
+    const ok = await dialogs.confirm({
+      title: `Turn off two-factor authentication for ${u.email}?`,
+      message: "Do this only if they lost their phone and recovery codes, and you are sure it is them asking. Their password alone will be enough to sign in.",
+      confirmLabel: "Turn off",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.admin.resetTwoFactor(u.id);
+      void qc.invalidateQueries({ queryKey: adminKey });
+      toast.show({ message: `Two-factor authentication is off for ${u.email}.` });
+    } catch (err) {
+      toast.error(err);
+    }
+  };
+
   return (
     <>
       <div className="list-toolbar">
@@ -460,6 +477,7 @@ function UsersTab() {
                         <span>
                           <span>{u.display_name || u.email}</span>
                           {u.is_admin && <span className="badge">Admin</span>}
+                          {u.two_factor && <span className="badge status-ok">2FA</span>}
                           {u.disabled && <span className="badge status-error">Disabled</span>}
                           {u.id === me.id && <span className="muted small"> (you)</span>}
                           {u.display_name && <div className="muted small">{u.email}</div>}
@@ -477,6 +495,16 @@ function UsersTab() {
                       <button className="icon-btn small" title="Edit" aria-label={`Edit ${u.email}`} onClick={() => setEditing(u)}>
                         <Pencil size={16} />
                       </button>
+                      {u.two_factor && u.id !== me.id && (
+                        <button
+                          className="icon-btn small"
+                          title="Turn off two-factor authentication"
+                          aria-label={`Turn off two-factor authentication for ${u.email}`}
+                          onClick={() => void resetTwoFactor(u)}
+                        >
+                          <KeyRound size={16} />
+                        </button>
+                      )}
                       <button
                         className="icon-btn small"
                         title={u.id === me.id ? "Sign out your other browsers" : "Sign out of all browsers"}
@@ -900,6 +928,12 @@ const auditActions: Record<string, string> = {
   logout: "Signed out",
   setup: "Completed setup",
   "password.change": "Changed password",
+  "2fa.enable": "Turned on two-factor authentication",
+  "2fa.disable": "Turned off two-factor authentication",
+  "2fa.recovery_codes": "Created recovery codes",
+  "2fa.reset": "Reset two-factor authentication",
+  "app_password.create": "Created app password",
+  "app_password.revoke": "Revoked app password",
   "session.revoke": "Signed out browsers",
   "user.create": "Created user",
   "user.update": "Changed user",
@@ -920,6 +954,7 @@ const auditSources: Record<AuditEntry["source"], string> = {
   web: "Webmail",
   imap: "IMAP",
   smtp: "SMTP",
+  dav: "CalDAV/CardDAV",
   cli: "Command line",
   system: "Server",
 };

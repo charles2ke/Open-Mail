@@ -15,6 +15,7 @@ import { CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
 import { Editor, type EditorHandle } from "./Editor";
 import { LabelEditor, labelColors } from "./LabelEditor";
+import { AppPasswordsSection, TwoFactorSection } from "./TwoFactor";
 import { useToast } from "./Toasts";
 
 const tabs = [
@@ -1100,7 +1101,7 @@ function AccountTab() {
     try {
       await api.changePassword(pw.current, pw.next);
       setPw({ current: "", next: "", confirm: "" });
-      toast.show({ message: "Password changed. Other browsers were signed out. Update the password in your mail apps too." });
+      toast.show({ message: "Password changed. Other browsers were signed out. App passwords were revoked, so mail apps need a new password too." });
     } catch (err) {
       setPwError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1136,7 +1137,7 @@ function AccountTab() {
         {quota > 0 ? `${formatBytes(user.used_bytes)} of ${formatBytes(quota)} used` : `${formatBytes(user.used_bytes)} used`}
       </Row>
       <form className="settings-form" onSubmit={changePassword}>
-        <Row title="Password" hint="The same password is used in mail apps.">
+        <Row title="Password" hint="Changing it also revokes your app passwords.">
           <div className="stack narrow">
             <label className="field">
               <span>Current password</span>
@@ -1182,6 +1183,7 @@ function AccountTab() {
           </div>
         </Row>
       </form>
+      <TwoFactorSection />
       <SessionsSection />
     </div>
   );
@@ -1345,7 +1347,12 @@ function AppsTab() {
           <Row title="Username">
             <code>{user.email}</code> <CopyButton text={user.email} />
           </Row>
-          <Row title="Password">Your TitoMail password (“normal password”)</Row>
+          <Row title="Password">
+            {user.two_factor
+              ? "An app password. Two-factor authentication is on, so your TitoMail password doesn't work in apps."
+              : "An app password, or your TitoMail password (“normal password”)"}
+          </Row>
+          <AppPasswordsSection />
           {section("imap", "Incoming mail (IMAP)")}
           {section("smtp", "Outgoing mail (SMTP)")}
           {servers.some((s) => s.socket === "plain") && (

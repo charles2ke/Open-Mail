@@ -1,7 +1,7 @@
 // The API of the demo: answers the requests the web interface makes to the
 // server, from the in-memory data.
 
-import type { Alias, AuditPage, Contact, DNSRecord, Domain, Filter, PartStatus, SessionInfo, Settings, Thread, Upload, User, WebSession } from "../types";
+import type { Alias, AppPassword, AuditPage, Contact, DNSRecord, Domain, Filter, PartStatus, SessionInfo, Settings, Thread, Upload, User, WebSession } from "../types";
 import * as cal from "./calendar";
 import { audit, db, hostname, iso, myAddresses, newId, now, publish, version } from "./db";
 import { HttpError } from "./http";
@@ -284,6 +284,25 @@ route("POST /api/account/password", (r) => {
   audit("password_change", db.user.email);
   return noContent();
 });
+let appPasswords: AppPassword[] = [];
+const demoCode = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n * 4)), (b, i) => (i && i % 4 === 0 ? "-" : "") + "abcdefghijklmnopqrstuvwxyz234567"[b % 32]).join("");
+route("GET /api/account/2fa", () => ({ enabled: false, recovery_codes: 0 }));
+route("POST /api/account/2fa/setup", () => {
+  throw new HttpError(400, "two-factor authentication isn't available in the demo");
+});
+route("GET /api/account/app-passwords", () => appPasswords);
+route("POST /api/account/app-passwords", (r) => {
+  const name = String(r.body.name ?? "").trim();
+  if (!name) throw new HttpError(400, "the app password needs a name");
+  const p = { id: newId(), name, created_at: iso(now()), last_used_at: null };
+  appPasswords = [p, ...appPasswords];
+  audit("app_password.create", db.user.email);
+  return json({ app_password: p, secret: demoCode(5) }, 201);
+});
+route("DELETE /api/account/app-passwords/{id}", (r) => {
+  appPasswords = appPasswords.filter((p) => p.id !== id(r));
+  return noContent();
+});
 const sessionView = (): WebSession[] => db.sessions.map((s) => ({ ...s, current: s.id === "current" }));
 route("GET /api/account/sessions", () => sessionView());
 route("DELETE /api/account/sessions", () => {
@@ -447,6 +466,7 @@ route("POST /api/admin/users", (r) => {
     quota_bytes: Number(r.body.quota_bytes) || 0,
     created_at: iso(now()),
     used_bytes: 0,
+    two_factor: false,
   };
   db.users.push(u);
   audit("user_create", email);
