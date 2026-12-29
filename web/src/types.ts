@@ -317,6 +317,36 @@ export interface QueueRcpt {
   last_error: string;
 }
 
+export interface SpamFilter {
+  spam: number;
+  ham: number;
+  required: number;
+  ready: boolean;
+  enabled: boolean;
+}
+
+export interface SpamSettings {
+  enabled: boolean;
+  threshold: number;
+}
+
+export interface Quarantined {
+  id: number;
+  created_at: string;
+  virus: string;
+  remote: string;
+  mail_from: string;
+  from: string;
+  recipients: string[];
+  subject: string;
+  size: number;
+}
+
+export interface Quarantine {
+  scanner: boolean;
+  messages: Quarantined[];
+}
+
 export interface QueueEntry {
   id: number;
   user_id: number;

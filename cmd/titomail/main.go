@@ -26,8 +26,10 @@ import (
 	"github.com/charles2ke/TitoMail/internal/api"
 	"github.com/charles2ke/TitoMail/internal/config"
 	"github.com/charles2ke/TitoMail/internal/email"
+	"github.com/charles2ke/TitoMail/internal/importer"
 	"github.com/charles2ke/TitoMail/internal/server"
 	"github.com/charles2ke/TitoMail/internal/store"
+	"github.com/charles2ke/TitoMail/internal/virus"
 	"github.com/charles2ke/TitoMail/web"
 )
 
@@ -42,6 +44,8 @@ Usage:
   titomail user passwd <email>      set an account's password
   titomail user reset-2fa <email>   turn off two-factor authentication
   titomail user list                list accounts
+  titomail import <email>           copy a mailbox from another IMAP server
+                                    (--host, --username, --tls, --oauth)
   titomail domain add <domain>      add a mail domain and print its DNS records
   titomail domain list              list mail domains
   titomail dns <domain>             print the DNS records a domain needs
@@ -51,6 +55,7 @@ Usage:
 
 Administration commands accept --data-dir (env TITOMAIL_DATA_DIR) and read
 passwords from TITOMAIL_PASSWORD, standard input or an interactive prompt.
+"import" reads the other account's password from TITOMAIL_IMPORT_PASSWORD.
 They are recorded in the audit log.
 `
 
@@ -83,6 +88,8 @@ func run(args []string, out io.Writer) error {
 		return userResetTwoFactor(args, out)
 	case "user list":
 		return userList(args, out)
+	case "import ":
+		return importCmd(args, out)
 	case "domain add":
 		return domainAdd(args, out)
 	case "domain list":
@@ -207,6 +214,26 @@ func readPassword() (string, error) {
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
 		return "", errors.New("no password given (set TITOMAIL_PASSWORD or pass it on standard input)")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readSecret reads the password or access token of an account on another
+// server.
+func readSecret(prompt string) (string, error) {
+	if pw := os.Getenv("TITOMAIL_IMPORT_PASSWORD"); pw != "" {
+		return pw, nil
+	}
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		fmt.Fprint(os.Stderr, prompt+": ")
+		b, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		return string(b), err
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
+		return "", errors.New("no password given (set TITOMAIL_IMPORT_PASSWORD or pass it on standard input)")
 	}
 	return strings.TrimRight(line, "\r\n"), nil
 }
@@ -352,6 +379,79 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func importCmd(args []string, out io.Writer) error {
+	fs, cfg := adminFlags("import")
+	host := fs.String("host", "", "IMAP server to import from, as host or host:port")
+	username := fs.String("username", "", "user name on that server (default: the account's address)")
+	mode := fs.String("tls", "tls", "connection security: tls, starttls or none")
+	oauth := fs.Bool("oauth", false, "sign in with an OAuth 2.0 access token instead of a password")
+	pos, err := parse(fs, args, 1, "--host <server> [flags] <email>")
+	if err != nil {
+		return err
+	}
+	if *host == "" {
+		return errors.New("--host is required")
+	}
+	if *mode != "tls" && *mode != "starttls" && *mode != "none" {
+		return fmt.Errorf("invalid --tls %q (use tls, starttls or none)", *mode)
+	}
+	addr := *host
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		port := "143"
+		if *mode == "tls" {
+			port = "993"
+		}
+		addr = net.JoinHostPort(strings.Trim(addr, "[]"), port)
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	u, err := st.UserByEmail(ctx, email.NormalizeAddress(pos[0]))
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no account %q", pos[0])
+	} else if err != nil {
+		return err
+	}
+	if *username == "" {
+		*username = u.Email
+	}
+	opts := importer.Options{
+		Addr: addr, TLS: *mode, Username: *username, OAuth: *oauth, MaxMessageBytes: cfg.MaxMessageBytes,
+		Log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
+	}
+	if cfg.ClamdAddr != "" {
+		if opts.Scanner, err = virus.NewClamd(cfg.ClamdAddr); err != nil {
+			return err
+		}
+	}
+	prompt := "Password of " + *username
+	if *oauth {
+		prompt = "Access token of " + *username
+	}
+	if opts.Password, err = readSecret(prompt); err != nil {
+		return err
+	}
+	res, err := importer.Run(ctx, st, u, opts)
+	if err != nil && res == (importer.Result{}) {
+		return err
+	}
+	if res.Added > 0 || err == nil {
+		audit(st, "mail.import", u.Email, fmt.Sprintf("%d messages from %s", res.Added, addr))
+	}
+	fmt.Fprintf(out, "%d messages imported, %d already here, %d skipped.\n", res.Added, res.Known, res.Skipped)
+	if err != nil {
+		return fmt.Errorf("the import stopped, run it again to continue: %w", err)
+	}
+	if res.FailedFolders > 0 {
+		return fmt.Errorf("%d folders could not be read", res.FailedFolders)
+	}
+	return nil
 }
 
 func domainAdd(args []string, out io.Writer) error {

@@ -15,6 +15,7 @@ import { CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
 import { Editor, type EditorHandle } from "./Editor";
 import { LabelEditor, labelColors } from "./LabelEditor";
+import { SpamFilterSection } from "./Spam";
 import { AppPasswordsSection, TwoFactorSection } from "./TwoFactor";
 import { useToast } from "./Toasts";
 
@@ -644,6 +645,7 @@ function FiltersTab() {
           <Plus size={16} /> Create a new filter
         </button>
       </div>
+      <SpamFilterSection />
       {editing && (
         <FilterEditor
           filter={editing}

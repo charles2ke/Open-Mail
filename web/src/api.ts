@@ -1,4 +1,7 @@
 import type {
+  Quarantine,
+  SpamFilter,
+  SpamSettings,
   AppPassword,
   TwoFactor,
   TwoFactorSetup,
@@ -186,6 +189,10 @@ export const api = {
   saveFilter: (f: Filter) => (f.id ? put<Filter>(`/api/filters/${f.id}`, f) : post<Filter>("/api/filters", f)),
   deleteFilter: (id: number) => del<unknown>(`/api/filters/${id}`),
 
+  spamFilter: () => get<SpamFilter>("/api/spam"),
+  trainSpamFilter: () => post<SpamFilter>("/api/spam/train"),
+  resetSpamFilter: () => del<SpamFilter>("/api/spam"),
+
   senders: () => get<SenderPref[]>("/api/senders"),
   setSender: (address: string, kind: "trusted" | "blocked") => post<unknown>("/api/senders", { address, kind }),
   deleteSender: (address: string) => del<unknown>(`/api/senders?address=${encodeURIComponent(address)}`),
@@ -247,6 +254,11 @@ export const api = {
     queue: () => get<QueueEntry[]>("/api/admin/queue"),
     retryQueue: (id: number) => post<unknown>(`/api/admin/queue/${id}/retry`),
     deleteQueue: (id: number) => del<unknown>(`/api/admin/queue/${id}`),
+    spam: () => get<SpamSettings>("/api/admin/spam"),
+    setSpam: (body: SpamSettings) => put<SpamSettings>("/api/admin/spam", body),
+    quarantine: () => get<Quarantine>("/api/admin/quarantine"),
+    releaseQuarantined: (id: number) => post<unknown>(`/api/admin/quarantine/${id}/release`),
+    deleteQuarantined: (id: number) => del<unknown>(`/api/admin/quarantine/${id}`),
     audit: (q: string, before?: number) =>
       get<AuditPage>(`/api/admin/audit?${new URLSearchParams({ q, ...(before ? { before: String(before) } : {}) })}`),
   },

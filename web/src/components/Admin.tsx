@@ -9,6 +9,7 @@ import type { AuditEntry, DNSRecord, Domain, QueueEntry, User } from "../types";
 import { formatBytes, fullDate, plural, relativeTime } from "../util";
 import { Avatar, CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
+import { SpamAdminTab } from "./Spam";
 import { useToast } from "./Toasts";
 
 const tabs = [
@@ -17,6 +18,7 @@ const tabs = [
   { id: "users", label: "Users" },
   { id: "aliases", label: "Aliases" },
   { id: "queue", label: "Mail queue" },
+  { id: "spam", label: "Spam & viruses" },
   { id: "audit", label: "Audit log" },
 ];
 
@@ -60,6 +62,7 @@ export function AdminPage({ tab }: { tab: string }) {
         {current === "users" && <UsersTab />}
         {current === "aliases" && <AliasesTab />}
         {current === "queue" && <QueueTab />}
+        {current === "spam" && <SpamAdminTab />}
         {current === "audit" && <AuditTab />}
       </div>
     </div>
@@ -945,6 +948,10 @@ const auditActions: Record<string, string> = {
   "alias.delete": "Deleted alias",
   "queue.retry": "Retried delivery",
   "queue.delete": "Deleted from queue",
+  "spam.settings": "Changed spam settings",
+  "quarantine.release": "Delivered from quarantine",
+  "quarantine.delete": "Deleted from quarantine",
+  "mail.import": "Imported mail",
   "calendar.share": "Shared calendar",
   "calendar.unshare": "Stopped sharing calendar",
   backup: "Backed up",
