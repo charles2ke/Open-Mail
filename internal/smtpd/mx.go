@@ -11,6 +11,7 @@ import (
 
 	"github.com/charles2ke/TitoMail/internal/delivery"
 	"github.com/charles2ke/TitoMail/internal/email"
+	spamscore "github.com/charles2ke/TitoMail/internal/spam"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
 
@@ -111,6 +112,13 @@ func (m *mxSession) Data(r io.Reader) error {
 		}
 		prepend = append(prepend, v.header(s.opts.Hostname))
 	}
+	gateway := ip
+	if !s.opts.AuthChecks {
+		gateway = nil
+	}
+	if parts := s.d.SpamRules(ctx, gateway, p); parts != nil {
+		prepend = append(prepend, foldHeader(spamscore.HeaderName, parts...))
+	}
 	if !spam {
 		for _, u := range m.users {
 			if s.d.ShouldClassifySpam(ctx, u, p) {
@@ -146,8 +154,11 @@ func (m *mxSession) Data(r io.Reader) error {
 	prepend = append([]string{foldHeader("Received", clauses...)}, prepend...)
 
 	// Drop Authentication-Results that claim to come from this server
-	// (RFC 8601 section 5) so senders cannot forge them.
+	// (RFC 8601 section 5) so senders cannot forge them, and spam scores.
 	final := rewriteHeader(raw, prepend, func(f headerField) bool {
+		if strings.EqualFold(f.name, spamscore.HeaderName) {
+			return true
+		}
 		if !strings.EqualFold(f.name, "Authentication-Results") {
 			return false
 		}

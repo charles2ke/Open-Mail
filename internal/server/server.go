@@ -120,6 +120,7 @@ func Run(ctx context.Context, opts Options) error {
 		AllowPrivateMX:  cfg.OutboundAllowPrivate,
 		Resolver:        opts.Resolver,
 		Dial:            opts.Dial,
+		Blocklists:      cfg.SpamBlocklistZones(),
 		Logger:          log.With("service", "delivery"),
 	}
 	if cfg.SpamAIEndpoint != "" {
@@ -243,6 +244,7 @@ func Run(ctx context.Context, opts Options) error {
 	bg, stopBG := context.WithCancel(context.WithoutCancel(ctx))
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() { d.Run(bg) })
+	bgWG.Go(func() { d.TrainSpam(bg) })
 	bgWG.Go(func() { maintain(bg, st, log, cfg.AuditRetention) })
 
 	errc := make(chan error, len(services))

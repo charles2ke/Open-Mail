@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/charles2ke/TitoMail/internal/email"
 )
 
 // Config holds the runtime configuration for all TitoMail services.
@@ -76,6 +78,8 @@ type Config struct {
 	// messages received from the internet.
 	InboundAuthChecks bool
 
+	// SpamBlocklists are DNS blocklist zones, separated by commas.
+	SpamBlocklists string
 	// SpamAIEndpoint is an explicitly configured OpenAI-compatible chat
 	// completions endpoint. Empty disables AI classification.
 	SpamAIEndpoint   string
@@ -212,6 +216,7 @@ func Register(fs *flag.FlagSet, cfg *Config) {
 	boolean(&cfg.DisableOutbound, "disable-outbound", "TITOMAIL_DISABLE_OUTBOUND", "keep remote mail queued instead of delivering it")
 	duration(&cfg.QueueMaxAge, "queue-max-age", "TITOMAIL_QUEUE_MAX_AGE", "how long to retry outbound delivery before bouncing")
 	boolean(&cfg.InboundAuthChecks, "inbound-auth-checks", "TITOMAIL_INBOUND_AUTH_CHECKS", "verify SPF/DKIM/DMARC on inbound mail")
+	str(&cfg.SpamBlocklists, "spam-blocklists", "TITOMAIL_SPAM_BLOCKLISTS", "comma-separated DNS blocklist zones to check sending servers against, e.g. zen.spamhaus.org")
 	str(&cfg.SpamAIEndpoint, "spam-ai-endpoint", "TITOMAIL_SPAM_AI_ENDPOINT", "OpenAI-compatible chat completions URL for opt-in AI spam classification")
 	str(&cfg.SpamAIModel, "spam-ai-model", "TITOMAIL_SPAM_AI_MODEL", "model name for AI spam classification")
 	str(&cfg.SpamAIAPIKey, "spam-ai-api-key", "TITOMAIL_SPAM_AI_API_KEY", "API key for AI spam classification")
@@ -273,6 +278,11 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("outbound-tls must be opportunistic, require or verify (got %q)", c.OutboundTLS))
 	}
+	for _, z := range c.SpamBlocklistZones() {
+		if !email.ValidAddress("x@" + z) {
+			return fmt.Errorf("spam-blocklists: %q is not a domain name", z)
+		}
+	}
 	if c.SpamAIEndpoint != "" {
 		u, err := url.Parse(c.SpamAIEndpoint)
 		if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil || u.Fragment != "" ||
@@ -325,6 +335,17 @@ func (c *Config) Validate() error {
 // TLSEnabled reports whether a TLS certificate source is configured.
 func (c *Config) TLSEnabled() bool {
 	return c.ACME || c.TLSCert != ""
+}
+
+// SpamBlocklistZones returns the DNS blocklists as a list.
+func (c *Config) SpamBlocklistZones() []string {
+	var zones []string
+	for _, z := range strings.Split(c.SpamBlocklists, ",") {
+		if z = strings.ToLower(strings.Trim(strings.TrimSpace(z), ".")); z != "" {
+			zones = append(zones, z)
+		}
+	}
+	return zones
 }
 
 // loadSecrets reads the secrets that are given as files. A file is read

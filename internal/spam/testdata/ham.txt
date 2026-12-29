@@ -1,0 +1,14 @@
+Meeting notes from Tuesday|Hi all, here are the notes from our planning meeting. Please review the schedule before Thursday and tell me if I forgot something.
+Dinner on Saturday?|Are you free on Saturday evening? We could cook pasta at our place, the kids would love to see you again.
+Your train ticket|Thank you for your booking. Your train leaves Berlin at 09:32 from platform 7. Please have your ticket ready.
+Garden photos|I attached a few photos of the garden. The tomatoes are finally ripe and the roses look lovely this summer.
+Re: Quarterly report|The report looks good. I changed two numbers in the second table, please check them before we send it to the client.
+School trip next week|Dear parents, the class will visit the museum next Wednesday. Children should bring lunch and a rain jacket.
+Library reminder|Two of your borrowed books are due next Monday. You can renew them on our website or at the front desk.
+Re: Bike repair|Your bike is ready, we replaced the brake pads and the chain. You can pick it up until six o'clock.
+Choir rehearsal moved|This week's rehearsal takes place on Thursday instead of Wednesday. Please bring the scores for the summer concert.
+Draft of the article|I finished the first draft of the article. Could you read the introduction and tell me whether it is clear?
+Re: Holiday plans|The cottage by the lake is available in August. Shall we book it for the second week, together with your parents?
+Appointment on Friday|This confirms your appointment on Friday at 10:15. Please bring your insurance card and arrive a few minutes early.
+Code review|I left some comments on the pull request. The parser needs a test for empty input, otherwise it looks good.
+Re: Birthday present|Mum would like the blue scarf from the shop near the station. Shall I buy it and we share the cost?

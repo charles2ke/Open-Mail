@@ -832,6 +832,12 @@ func (s *Store) CopyMessages(ctx context.Context, userID, srcID int64, uids []ui
 		if len(msgs) == 0 {
 			return nil
 		}
+		// Some mail apps move messages by copying and deleting them.
+		if srcID != dstID {
+			if err := noteJunkMoveTx(ctx, tx, userID, msgs, dstID); err != nil {
+				return err
+			}
+		}
 		first, err := allocUIDs(ctx, tx, dstID, len(msgs))
 		if err != nil {
 			return err
@@ -870,6 +876,9 @@ func moveTx(ctx context.Context, tx *sql.Tx, emit emitFunc, userID int64, msgs [
 	}
 	if len(todo) == 0 {
 		return nil, nil, nil
+	}
+	if err := noteJunkMoveTx(ctx, tx, userID, todo, dstID); err != nil {
+		return nil, nil, err
 	}
 	first, err := allocUIDs(ctx, tx, dstID, len(todo))
 	if err != nil {

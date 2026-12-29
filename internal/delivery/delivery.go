@@ -64,7 +64,9 @@ type Options struct {
 	// SpamClassifier is optional. Configure it only when the server
 	// administrator explicitly enables an external or self-hosted classifier.
 	SpamClassifier SpamClassifier
-	Resolver       Resolver
+	// Blocklists are the zones of DNS blocklists to check senders against.
+	Blocklists []string
+	Resolver   Resolver
 	// Dial opens outbound connections. Defaults to a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Concurrency limits simultaneous delivery attempts.
@@ -222,8 +224,10 @@ func (d *Deliverer) DeliverLocal(ctx context.Context, u *store.User, in *Inbound
 	}
 	trustedSender := pref == store.SenderTrusted || (from != "" && d.st.IsContact(ctx, u.ID, from))
 	spam := in.Spam
-	if spam && trustedSender {
+	if trustedSender {
 		spam = false
+	} else if !spam && pref != store.SenderBlocked {
+		spam = d.scoreSpam(ctx, u, p)
 	}
 
 	var flags []string
@@ -291,6 +295,11 @@ func (d *Deliverer) DeliverLocal(ctx context.Context, u *store.User, in *Inbound
 		return nil, err
 	}
 	trusted := mb.SpecialUse != store.SpecialJunk && mb.SpecialUse != store.SpecialTrash
+	if trusted && trustedSender && in.FromVerified {
+		if err := d.st.LearnHam(ctx, u.ID, m.BlobID); err != nil {
+			d.log.Warn("training the spam filter failed", "user", u.Email, "err", err)
+		}
+	}
 	autoReply := true
 	// Invitations must come from their organizer and replies from the
 	// guest, which only an authenticated From address shows.
