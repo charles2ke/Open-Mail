@@ -1,20 +1,34 @@
 # Open-Mail
 
-A self-hosted email server with a webmail client and a calendar. It is a single Go binary that receives and sends mail over SMTP,
-serves IMAP to desktop and phone mail apps, and embeds a React web interface.
-Everything is stored in one SQLite database.
+**Host email and calendars for your own domains.** Open-Mail (formerly TitoMail)
+packages the mail server, webmail and calendar in one Go binary. It stores mail and calendar
+data in SQLite, so you don't need a separate database server.
 
-Project page: <https://charles2ke.github.io/TitoMail/>
+[Try the browser demo](https://charles2ke.github.io/Open-Mail/demo/) ·
+[Run locally](#quick-start-local) · [Deployment guide](#running-in-production) ·
+[Screenshots](#screenshots) · [Project page](https://charles2ke.github.io/Open-Mail/)
 
-Demo: <https://charles2ke.github.io/TitoMail/demo/>. It is the web interface
-running in your browser with made-up sample data. Nothing is really sent, and
-changes are lost when you reload.
+The demo uses sample data in your browser. It sends no mail and resets on reload.
+
+- **Use webmail or your own mail app.** Search conversations, filter incoming
+  mail and schedule replies in the browser, or connect via IMAP and SMTP.
+- **Plan meetings from your inbox.** Respond to invitations directly in email,
+  track guest replies and share availability with others on your server.
+- **Control access to sensitive messages.** Send a password-protected link
+  that expires automatically or that you can revoke. Recipients don't need
+  an Open-Mail account.
+- **Manage multiple domains in one place.** Set up aliases and quotas, check
+  DNS records and inspect the delivery queue from the admin console.
+
+Open-Mail hasn't been used in production yet. Review the
+[project status](#project-status) and [limitations](#limitations) before
+moving an existing domain.
 
 ![The TitoMail calendar's week view, with London and Tokyo times beside the hours and a world clock](docs/screenshots/26-calendar-week.png)
 
 ## Features
 
-**Webmail**
+### Webmail
 
 - Conversation view (can be turned off), stars, archive, spam, trash, and
   colored labels.
@@ -43,7 +57,7 @@ changes are lost when you reload.
 - HTML email is sanitized and shown in a sandboxed frame. External images
   are blocked until you allow them.
 
-**Calendar**
+### Calendar
 
 - Day, week, month and schedule views. You can have several calendars,
   each with its own color, and show or hide each one.
@@ -78,7 +92,7 @@ changes are lost when you reload.
 - Keyboard shortcuts for moving between days, weeks and months and for
   changing views.
 
-**Mail server**
+### Mail server
 
 - Inbound SMTP (MX) with SPF, DKIM and DMARC verification. The results are
   recorded in an `Authentication-Results` header. Mail is rejected or moved
@@ -98,7 +112,7 @@ changes are lost when you reload.
 - Client autoconfiguration through Thunderbird-style `autoconfig`, Outlook
   `autodiscover` and DNS SRV records.
 
-**Security and operations**
+### Security and operations
 
 - An audit log of sign-ins, failed sign-ins and administrative changes.
 - A list of signed-in browsers, so you can sign out the ones you don't
