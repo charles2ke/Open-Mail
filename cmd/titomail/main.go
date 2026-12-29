@@ -40,6 +40,7 @@ Usage:
   titomail [serve] [flags]          run the server (see "titomail serve -h")
   titomail user add <email>         create an account (--admin, --name, --quota-mb)
   titomail user passwd <email>      set an account's password
+  titomail user reset-2fa <email>   turn off two-factor authentication
   titomail user list                list accounts
   titomail domain add <domain>      add a mail domain and print its DNS records
   titomail domain list              list mail domains
@@ -78,6 +79,8 @@ func run(args []string, out io.Writer) error {
 		return userAdd(args, out)
 	case "user passwd":
 		return userPasswd(args, out)
+	case "user reset-2fa":
+		return userResetTwoFactor(args, out)
 	case "user list":
 		return userList(args, out)
 	case "domain add":
@@ -276,7 +279,33 @@ func userPasswd(args []string, out io.Writer) error {
 		return err
 	}
 	audit(st, "user.update", u.Email, "password reset")
-	fmt.Fprintf(out, "Password changed for %s; existing web sessions were signed out\n", u.Email)
+	fmt.Fprintf(out, "Password changed for %s; existing web sessions were signed out and app passwords revoked\n", u.Email)
+	return nil
+}
+
+func userResetTwoFactor(args []string, out io.Writer) error {
+	fs, cfg := adminFlags("user reset-2fa")
+	pos, err := parse(fs, args, 1, "[flags] <email>")
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	u, err := st.UserByEmail(ctx, pos[0])
+	if err != nil {
+		return fmt.Errorf("%s: %w", pos[0], err)
+	}
+	if err := st.DisableTwoFactor(ctx, u.ID); errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("two-factor authentication is not on for %s", u.Email)
+	} else if err != nil {
+		return err
+	}
+	audit(st, "2fa.reset", u.Email, "")
+	fmt.Fprintf(out, "Two-factor authentication is off for %s\n", u.Email)
 	return nil
 }
 

@@ -97,18 +97,26 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	u, err := a.auth.Login(r.Context(), store.SourceWeb, a.clientAddr(r), req.Email, req.Password)
+	u, recovery, err := a.auth.LoginWeb(r.Context(), a.clientAddr(r), req.Email, req.Password, req.Code)
+	if errors.Is(err, auth.ErrTwoFactorRequired) || errors.Is(err, auth.ErrWrongCode) {
+		return writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "two_factor_required": true})
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidCredentials) {
 			a.log.Info("web login failed", "remote", a.clientAddr(r), "user", req.Email)
 		}
 		return err
 	}
-	a.audit(r, u.Email, "login", "", "")
+	detail := ""
+	if recovery {
+		detail = "with a recovery code"
+	}
+	a.audit(r, u.Email, "login", "", detail)
 	return a.startSession(w, r, u)
 }
 

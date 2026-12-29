@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,13 @@ import (
 
 // ErrThrottled is returned when too many failed attempts were made recently.
 var ErrThrottled = errors.New("too many failed login attempts, try again later")
+
+// ErrTwoFactorRequired is returned for a correct password of a user with
+// two-factor authentication when no code was given.
+var ErrTwoFactorRequired = errors.New("enter the code from your authenticator app")
+
+// ErrWrongCode is returned for a wrong or used two-factor code.
+var ErrWrongCode = errors.New("that code is not correct or was already used")
 
 // Limiter blocks a key after max failures within window. The block lasts
 // until the window that started with the first failure ends. Attempts that
@@ -127,6 +135,11 @@ type Authenticator struct {
 	st      *store.Store
 	byIP    *Limiter
 	byLogin *Limiter
+	// byCode limits wrong two-factor codes per account.
+	byCode *Limiter
+	// notices limits audit entries for apps that keep using the account
+	// password after two-factor authentication was turned on.
+	notices *Limiter
 	// checks limits concurrent password checks, which are CPU-bound by
 	// design, so that bursts of logins queue instead of starving the server.
 	checks chan struct{}
@@ -139,6 +152,8 @@ func New(st *store.Store) *Authenticator {
 		st:      st,
 		byIP:    NewLimiter(10, 15*time.Minute),
 		byLogin: NewLimiter(20, 15*time.Minute),
+		byCode:  NewLimiter(10, time.Hour),
+		notices: NewLimiter(1, time.Hour),
 		checks:  make(chan struct{}, runtime.GOMAXPROCS(0)),
 	}
 }
@@ -170,11 +185,62 @@ func RemoteIP(remote string) string {
 	return remote
 }
 
-// Login verifies credentials for a client connecting from remote (an
-// "ip:port" or bare IP) through source, one of the store.Source constants.
-// It returns store.ErrInvalidCredentials or ErrThrottled on failure. Failed
-// attempts on existing accounts are recorded in the audit log.
+// Login verifies the credentials an app sent from remote (an "ip:port" or
+// bare IP) through source, one of the store.Source constants. App passwords
+// are accepted and, unless two-factor authentication is on, the account
+// password. It returns store.ErrInvalidCredentials or ErrThrottled on
+// failure. Failed attempts on existing accounts are recorded in the audit
+// log.
 func (a *Authenticator) Login(ctx context.Context, source, remote, username, password string) (*store.User, error) {
+	return a.attempt(ctx, source, remote, username, func(login string) (*store.User, error) {
+		u, err := a.check(ctx, func() (*store.User, error) { return a.st.AuthenticateApp(ctx, login, password) })
+		if errors.Is(err, store.ErrAppPasswordRequired) && a.notices.Begin(login) {
+			a.auditFailure(ctx, source, remote, login, err.Error())
+			a.notices.End(true, login)
+		}
+		return u, err
+	})
+}
+
+// LoginWeb verifies credentials for the web interface: the account password
+// and, if two-factor authentication is on, a code from the authenticator app
+// or a recovery code. Without a code it returns ErrTwoFactorRequired for a
+// correct password. recovery reports whether a recovery code was used.
+func (a *Authenticator) LoginWeb(ctx context.Context, remote, username, password, code string) (u *store.User, recovery bool, err error) {
+	u, err = a.attempt(ctx, store.SourceWeb, remote, username, func(login string) (*store.User, error) {
+		u, err := a.check(ctx, func() (*store.User, error) { return a.st.Authenticate(ctx, login, password) })
+		if err != nil || !u.TwoFactor {
+			return u, err
+		}
+		if strings.TrimSpace(code) == "" {
+			return nil, ErrTwoFactorRequired
+		}
+		if !a.byCode.Begin(login) {
+			return nil, ErrThrottled
+		}
+		recovery, err = a.st.UseSecondFactor(ctx, u.ID, code)
+		wrong := errors.Is(err, store.ErrInvalidCredentials)
+		a.byCode.End(wrong, login)
+		if wrong {
+			return nil, ErrWrongCode
+		}
+		return u, err
+	})
+	return u, recovery, err
+}
+
+// VerifyPassword checks the account password of a user who is signed in to
+// the web interface already.
+func (a *Authenticator) VerifyPassword(ctx context.Context, remote, username, password string) error {
+	_, err := a.attempt(ctx, store.SourceWeb, remote, username, func(login string) (*store.User, error) {
+		return a.check(ctx, func() (*store.User, error) { return a.st.Authenticate(ctx, login, password) })
+	})
+	return err
+}
+
+// attempt runs verify within the limits on failures. verify gets the
+// normalized username.
+func (a *Authenticator) attempt(ctx context.Context, source, remote, username string, verify func(login string) (*store.User, error)) (*store.User, error) {
 	ipKey := ClientKey(remote)
 	// The account limit is keyed on the address the store looks up, so that
 	// every spelling of a username that reaches an account shares it.
@@ -191,30 +257,35 @@ func (a *Authenticator) Login(ctx context.Context, source, remote, username, pas
 		a.byIP.End(failed, ipKey)
 		a.byLogin.End(failed, login)
 	}()
-	u, err := a.check(ctx, login, password)
-	if errors.Is(err, store.ErrInvalidCredentials) {
+	u, err := verify(login)
+	switch {
+	case err == nil:
+		a.byLogin.Reset(login)
+		return u, nil
+	case errors.Is(err, store.ErrAppPasswordRequired):
+		// The password was right, so this is no guess: a phone that still
+		// has it must not lock its owner out. The app learns nothing more.
+		return nil, store.ErrInvalidCredentials
+	case errors.Is(err, store.ErrInvalidCredentials):
 		failed = true
-		a.auditFailure(ctx, source, remote, login)
-		return nil, err
+		a.auditFailure(ctx, source, remote, login, "wrong password")
+	case errors.Is(err, ErrWrongCode):
+		failed = true
+		a.auditFailure(ctx, source, remote, login, "wrong two-factor code")
 	}
-	if err != nil {
-		return nil, err
-	}
-	a.byLogin.Reset(login)
-	return u, nil
+	return nil, err
 }
 
 // auditFailure records a failed attempt on an existing account. Attempts on
 // addresses without an account are only logged by the caller, so that
 // guessing addresses cannot fill the audit log.
-func (a *Authenticator) auditFailure(ctx context.Context, source, remote, login string) {
+func (a *Authenticator) auditFailure(ctx context.Context, source, remote, login, detail string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	u, err := a.st.UserByEmail(ctx, login)
 	if err != nil {
 		return
 	}
-	detail := "wrong password"
 	if u.Disabled {
 		detail = "account disabled"
 	}
@@ -225,12 +296,12 @@ func (a *Authenticator) auditFailure(ctx context.Context, source, remote, login 
 }
 
 // check verifies a password, waiting while too many checks are running.
-func (a *Authenticator) check(ctx context.Context, login, password string) (*store.User, error) {
+func (a *Authenticator) check(ctx context.Context, verify func() (*store.User, error)) (*store.User, error) {
 	select {
 	case a.checks <- struct{}{}:
 		defer func() { <-a.checks }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return a.st.Authenticate(ctx, login, password)
+	return verify()
 }

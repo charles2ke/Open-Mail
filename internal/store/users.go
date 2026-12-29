@@ -34,6 +34,10 @@ const DKIMSelector = "titomail"
 // ErrInvalidCredentials is returned by Authenticate on any failure.
 var ErrInvalidCredentials = errors.New("invalid email or password")
 
+// ErrAppPasswordRequired is returned by AuthenticateApp for the correct
+// account password of a user with two-factor authentication.
+var ErrAppPasswordRequired = errors.New("two-factor authentication is on; use an app password")
+
 // Domain is a mail domain hosted by this server.
 type Domain struct {
 	ID             int64     `json:"id"`
@@ -90,6 +94,10 @@ type User struct {
 	Settings     Settings  `json:"-"`
 	CreatedAt    time.Time `json:"created_at"`
 	UsedBytes    int64     `json:"used_bytes"`
+	// TwoFactor is set if two-factor authentication is on.
+	TwoFactor bool `json:"two_factor"`
+	// AppPasswordID is the app password the user logged in with, if any.
+	AppPasswordID int64 `json:"-"`
 }
 
 // Address returns the user's address with display name.
@@ -464,14 +472,15 @@ func (s *Store) CreateUser(ctx context.Context, nu NewUser) (*User, error) {
 }
 
 const userCols = `u.id, u.domain_id, u.email, u.display_name, u.password_hash, u.is_admin, u.disabled,
-	u.quota_bytes, u.settings, u.created_at`
+	u.quota_bytes, u.settings, u.created_at,
+	EXISTS(SELECT 1 FROM two_factor tf WHERE tf.user_id = u.id AND tf.enabled = 1)`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var settings string
 	var created int64
 	if err := row.Scan(&u.ID, &u.DomainID, &u.Email, &u.DisplayName, &u.PasswordHash, &u.IsAdmin, &u.Disabled,
-		&u.QuotaBytes, &settings, &created); err != nil {
+		&u.QuotaBytes, &settings, &created, &u.TwoFactor); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -508,7 +517,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 		var settings string
 		var created int64
 		if err := rows.Scan(&u.ID, &u.DomainID, &u.Email, &u.DisplayName, &u.PasswordHash, &u.IsAdmin, &u.Disabled,
-			&u.QuotaBytes, &settings, &created, &u.UsedBytes); err != nil {
+			&u.QuotaBytes, &settings, &created, &u.TwoFactor, &u.UsedBytes); err != nil {
 			return nil, err
 		}
 		u.Settings = parseSettings(settings)
@@ -576,13 +585,16 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, up UserUpdate) error {
 			emit(Change{Kind: UserChanged, UserID: id})
 		}
 		if up.Disabled != nil && *up.Disabled {
-			_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `DELETE FROM app_passwords WHERE user_id = ?`, id)
 		}
 		return err
 	})
 }
 
-// SetPassword changes a user's password.
+// SetPassword changes a user's password and revokes their app passwords.
 func (s *Store) SetPassword(ctx context.Context, id int64, pw string) error {
 	hash, err := HashPassword(pw)
 	if err != nil {
@@ -596,13 +608,16 @@ func (s *Store) SetPassword(ctx context.Context, id int64, pw string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM app_passwords WHERE user_id = ?`, id); err != nil {
+			return err
+		}
 		emit(Change{Kind: UserChanged, UserID: id})
 		return nil
 	})
 }
 
-// SetPasswordAndRevokeSessions changes a user's password, revokes their
-// sessions other than keepToken, and records the audit event atomically.
+// SetPasswordAndRevokeSessions changes a user's password, revokes their app
+// passwords and their sessions other than keepToken, and records the audit event atomically.
 func (s *Store) SetPasswordAndRevokeSessions(ctx context.Context, id int64, pw, keepToken string, audit func(int64) AuditEntry) (int64, error) {
 	if audit == nil {
 		return 0, errors.New("audit entry is required")
@@ -619,6 +634,9 @@ func (s *Store) SetPasswordAndRevokeSessions(ctx context.Context, id int64, pw, 
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM app_passwords WHERE user_id = ?`, id); err != nil {
+			return err
 		}
 		res, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, id, hashToken(keepToken))
 		if err != nil {
@@ -720,18 +738,29 @@ func (s *Store) Authenticate(ctx context.Context, addr, password string) (*User,
 }
 
 // RecheckUser returns ErrInvalidCredentials when u, as returned by
-// Authenticate, must no longer use the connection it logged in on: the
-// account was deleted or disabled, or its password changed since.
+// Authenticate or AuthenticateApp, must no longer use the connection it
+// logged in on: the account was deleted or disabled, its app password was
+// revoked, or its password changed or two-factor authentication was turned
+// on since.
 func (s *Store) RecheckUser(ctx context.Context, u *User) error {
 	var hash string
-	var disabled bool
-	err := s.db.QueryRowContext(ctx, `SELECT password_hash, disabled FROM users WHERE id = ?`, u.ID).Scan(&hash, &disabled)
+	var disabled, twoFactor, appPassword bool
+	err := s.db.QueryRowContext(ctx, `SELECT password_hash, disabled,
+		EXISTS(SELECT 1 FROM two_factor WHERE user_id = u.id AND enabled = 1),
+		EXISTS(SELECT 1 FROM app_passwords WHERE user_id = u.id AND id = ?)
+		FROM users u WHERE id = ?`, u.AppPasswordID, u.ID).Scan(&hash, &disabled, &twoFactor, &appPassword)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return ErrInvalidCredentials
 	case err != nil:
 		return err
-	case disabled || hash != u.PasswordHash:
+	case disabled:
+		return ErrInvalidCredentials
+	case u.AppPasswordID != 0:
+		if !appPassword {
+			return ErrInvalidCredentials
+		}
+	case hash != u.PasswordHash || (twoFactor && !u.TwoFactor):
 		return ErrInvalidCredentials
 	}
 	return nil

@@ -464,6 +464,7 @@ func (a *API) routes() {
 
 	a.calendarRoutes()
 	a.secureRoutes()
+	a.twoFactorRoutes()
 
 	a.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such API endpoint")
