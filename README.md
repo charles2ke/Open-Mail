@@ -1,5 +1,7 @@
 # Open-Mail
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 A self-hosted email server with a webmail client and a calendar. It is a single Go binary that receives and sends mail over SMTP,
 serves IMAP to desktop and phone mail apps, and embeds a React web interface.
 Everything is stored in one SQLite database.
