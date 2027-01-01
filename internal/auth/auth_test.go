@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -79,6 +80,148 @@ func TestConcurrentAttemptsCannotExceedLimit(t *testing.T) {
 	if failed != 10 {
 		t.Fatalf("%d passwords were checked, want 10", failed)
 	}
+}
+
+func waitForLimiterWaiter(t *testing.T, l *Limiter, key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		l.mu.Lock()
+		e := l.entries[key]
+		waiting := e != nil && e.changed != nil
+		l.mu.Unlock()
+		if waiting {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("attempt did not wait for a limiter slot")
+}
+
+func TestDAVWaitsForConcurrentAttempts(t *testing.T) {
+	a := newTestAuth(t, 4)
+	const ip = "192.0.2.7"
+	for range 10 {
+		if !a.byIP.Begin(ip) {
+			t.Fatal("reserve IP slot")
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Login(context.Background(), store.SourceDAV, ip, "alice@example.test", "correct horse")
+		done <- err
+	}()
+	waitForLimiterWaiter(t, a.byIP, ip)
+	a.byIP.End(false, ip)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DAV login after slot released: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DAV login did not resume")
+	}
+	for range 9 {
+		a.byIP.End(false, ip)
+	}
+}
+
+func TestDAVWaitingPreservesFailureLimit(t *testing.T) {
+	a := newTestAuth(t, 4)
+	const ip = "192.0.2.7"
+	for range 10 {
+		if !a.byIP.Begin(ip) {
+			t.Fatal("reserve IP slot")
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Login(context.Background(), store.SourceDAV, ip, "alice@example.test", "correct horse")
+		done <- err
+	}()
+	waitForLimiterWaiter(t, a.byIP, ip)
+	for range 10 {
+		a.byIP.End(true, ip)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrThrottled) {
+			t.Fatalf("DAV login after failures: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DAV login did not resume")
+	}
+	if _, err := a.Login(context.Background(), store.SourceSMTP, ip, "alice@example.test", "correct horse"); !errors.Is(err, ErrThrottled) {
+		t.Fatalf("SMTP login after shared failures: %v", err)
+	}
+}
+
+func TestDAVAccountWaitCancellationReleasesIPSlot(t *testing.T) {
+	a := newTestAuth(t, 4)
+	const login, ip = "alice@example.test", "192.0.2.7"
+	for range 20 {
+		if !a.byLogin.Begin(login) {
+			t.Fatal("reserve account slot")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Login(ctx, store.SourceDAV, ip, login, "correct horse")
+		done <- err
+	}()
+	waitForLimiterWaiter(t, a.byLogin, login)
+	if _, err := a.attempt(context.Background(), store.SourceDAV, ip, "bob@example.test", func(string) (*store.User, error) {
+		return &store.User{}, nil
+	}); err != nil {
+		t.Fatalf("unrelated account on same network: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled DAV login: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled DAV login did not return")
+	}
+	a.byIP.mu.Lock()
+	e := a.byIP.entries[ip]
+	a.byIP.mu.Unlock()
+	if e != nil {
+		t.Fatal("canceled DAV login retained its IP reservation")
+	}
+	for range 20 {
+		a.byLogin.End(false, login)
+	}
+}
+
+func TestDAVWaitEndsWhenFailureWindowExpires(t *testing.T) {
+	a := newTestAuth(t, 4)
+	a.byIP = NewLimiter(2, 500*time.Millisecond)
+	const ip = "192.0.2.7"
+	if !a.byIP.Begin(ip) {
+		t.Fatal("reserve IP slot")
+	}
+	a.byIP.End(true, ip)
+	if !a.byIP.Begin(ip) {
+		t.Fatal("reserve pending IP slot")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Login(context.Background(), store.SourceDAV, ip, "alice@example.test", "correct horse")
+		done <- err
+	}()
+	waitForLimiterWaiter(t, a.byIP, ip)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DAV login after window expired: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DAV login did not resume when the window expired")
+	}
+	a.byIP.End(false, ip)
 }
 
 func TestFailedLoginsOnAccountsAreAudited(t *testing.T) {

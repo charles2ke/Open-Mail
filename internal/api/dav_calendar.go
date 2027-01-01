@@ -189,6 +189,9 @@ func (d *davReq) readEvent() ([]*ical.Event, error) {
 		if p := ev.Source.Get("RECURRENCE-ID"); p != nil && len(p.Params["RANGE"]) > 0 {
 			return nil, badCalendarData("recurrence ranges are not supported")
 		}
+		if ev.Source.Get("RDATE") != nil || ev.Source.Get("EXRULE") != nil {
+			return nil, badCalendarData("RDATE and EXRULE are not supported")
+		}
 		seen[rowKey(ev.RecurrenceID)] = true
 		if ev.Start.IsZero() {
 			return nil, badCalendarData("the event needs a start")
@@ -469,6 +472,25 @@ func answerRows(before []*store.CalendarEvent, evs []*ical.Event, isOwn func(str
 	if master != nil {
 		masterStatus = master.MyStatus()
 	}
+	updateAgents := func(target *store.CalendarEvent, ev *ical.Event) {
+		if ev.Organizer != nil && strings.EqualFold(ev.Organizer.Email, target.Organizer) {
+			target.OrganizerScheduleAgent = ev.Organizer.ScheduleAgent
+		}
+		if g := target.Guest(target.InvitedAs); g != nil {
+			for _, a := range ev.Attendees {
+				if strings.EqualFold(a.Email, g.Email) {
+					g.ScheduleAgent = a.ScheduleAgent
+					break
+				}
+			}
+		}
+	}
+	agentKey := func(agent string) string {
+		if agent == "" {
+			return "SERVER"
+		}
+		return strings.ToUpper(agent)
+	}
 	for _, ev := range evs {
 		var target *store.CalendarEvent
 		if ev.RecurrenceID.IsZero() {
@@ -485,17 +507,27 @@ func answerRows(before []*store.CalendarEvent, evs []*ical.Event, isOwn func(str
 		}
 		added := false
 		if target == nil {
-			if master == nil || master.RRule == "" || ev.RecurrenceID.IsZero() || status == "" || status == masterStatus {
+			if master == nil || master.RRule == "" || ev.RecurrenceID.IsZero() {
 				continue
 			}
 			if slices.ContainsFunc(master.ExDates, ev.RecurrenceID.Equal) || !occursAt(master, ev.RecurrenceID) {
 				continue
 			}
-			target, added = instance(ev.RecurrenceID), true
+			target = instance(ev.RecurrenceID)
+			updateAgents(target, ev)
+			agentChanged := agentKey(target.OrganizerScheduleAgent) != agentKey(master.OrganizerScheduleAgent)
+			if g, mg := target.Guest(target.InvitedAs), master.Guest(master.InvitedAs); g != nil && mg != nil {
+				agentChanged = agentChanged || agentKey(g.ScheduleAgent) != agentKey(mg.ScheduleAgent)
+			}
+			if (status == "" || status == masterStatus) && !agentChanged {
+				continue
+			}
+			added = true
 		}
 		if target.Status != store.EventCancelled {
 			target.Busy = !ev.Transparent
 		}
+		updateAgents(target, ev)
 		if g := target.Guest(target.InvitedAs); g != nil && status != "" && status != g.Status {
 			g.Status = status
 			replies = append(replies, target)

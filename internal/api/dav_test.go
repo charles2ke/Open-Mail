@@ -183,6 +183,21 @@ func TestDAVSignInAndDiscovery(t *testing.T) {
 	c.want(207, "PROPFIND", c.home, "", "Depth", "0")
 }
 
+func TestDAVFailedLoginsRemainThrottled(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	c := e.dav(e.user("ann@example.test", false))
+	c.pass = "wrong password"
+	for range 10 {
+		if code, _, h := c.do("PROPFIND", davRoot, "", "Depth", "0"); code != http.StatusUnauthorized || !strings.HasPrefix(h.Get("WWW-Authenticate"), "Basic") {
+			t.Fatalf("wrong credentials: status %d, headers %v", code, h)
+		}
+	}
+	c.pass = "correct horse"
+	if code, _, h := c.do("PROPFIND", davRoot, "", "Depth", "0"); code != http.StatusTooManyRequests || h.Get("Retry-After") != "300" {
+		t.Fatalf("login after failures: status %d, headers %v", code, h)
+	}
+}
+
 func TestDAVEventsSyncBothWays(t *testing.T) {
 	e := newEnv(t, Options{AllowInsecureAuth: true})
 	ann := e.user("ann@example.test", false)

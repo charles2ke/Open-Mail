@@ -343,6 +343,90 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+func TestPlanRejectsDestinationCollisions(t *testing.T) {
+	dst := newAccount(t, "me@new.test", 0)
+	im := &importer{st: dst.st, user: dst.user}
+	l := func(name string, delim rune) *imap.ListData {
+		return &imap.ListData{Mailbox: name, Delim: delim}
+	}
+	tests := []struct {
+		name  string
+		list  []*imap.ListData
+		gmail bool
+		want  string
+	}{
+		{
+			name: "normalized source folders",
+			list: []*imap.ListData{l("A/B", '.'), l("A-B", '.')},
+			want: "same destination folder",
+		},
+		{
+			name: "special folder aliases",
+			list: []*imap.ListData{l("Sent Items", '/'), l("Sent", '/')},
+			want: "same destination folder",
+		},
+		{
+			name:  "case-insensitive Gmail labels",
+			list:  []*imap.ListData{l("Travel", '/'), l("travel", '/')},
+			gmail: true,
+			want:  "same Gmail label",
+		},
+		{
+			name: "truncated Gmail labels",
+			list: []*imap.ListData{
+				l(strings.Repeat("x", 100)+"a", '/'),
+				l(strings.Repeat("x", 100)+"b", '/'),
+			},
+			gmail: true,
+			want:  "same Gmail label",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := im.validateDestinations(context.Background(), plan(tt.list, tt.gmail))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("validateDestinations() error = %v, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPlanUsesRenamedSpecialDestination(t *testing.T) {
+	ctx := context.Background()
+	dst := newAccount(t, "me@new.test", 0)
+	sent, err := dst.st.MailboxBySpecial(ctx, dst.user.ID, store.SpecialSent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.st.RenameMailbox(ctx, dst.user.ID, sent.ID, "Old Sent"); err != nil {
+		t.Fatal(err)
+	}
+	im := &importer{st: dst.st, user: dst.user}
+	special := &imap.ListData{Mailbox: "Sent Mail", Delim: '/', Attrs: []imap.MailboxAttr{imap.MailboxAttrSent}}
+	ordinary := func(name string) *imap.ListData {
+		return &imap.ListData{Mailbox: name, Delim: '/'}
+	}
+	if err := im.validateDestinations(ctx, plan([]*imap.ListData{special, ordinary("Old Sent")}, false)); err == nil || !strings.Contains(err.Error(), "same destination folder") {
+		t.Fatalf("renamed special destination collision: %v", err)
+	}
+	if err := im.validateDestinations(ctx, plan([]*imap.ListData{special, ordinary("Sent")}, false)); err != nil {
+		t.Fatalf("old default name should be available: %v", err)
+	}
+}
+
+func TestPlanAllowsAllMailAndLabelsToShareArchive(t *testing.T) {
+	dst := newAccount(t, "me@new.test", 0)
+	im := &importer{st: dst.st, user: dst.user}
+	folders := plan([]*imap.ListData{
+		{Mailbox: "[Gmail]/All Mail", Delim: '/', Attrs: []imap.MailboxAttr{imap.MailboxAttrAll}},
+		{Mailbox: "[Gmail]/Archive", Delim: '/', Attrs: []imap.MailboxAttr{imap.MailboxAttrArchive}},
+		{Mailbox: "Travel", Delim: '/'},
+	}, true)
+	if err := im.validateDestinations(context.Background(), folders); err != nil {
+		t.Fatalf("shared archive destination: %v", err)
+	}
+}
+
 func TestFolderName(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

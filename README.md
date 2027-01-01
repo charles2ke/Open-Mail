@@ -353,6 +353,10 @@ is running.
 
 - Folders, dates, and the read, starred, answered and forwarded state are
   kept. Gmail labels become labels.
+- If distinct source folders normalize to the same destination folder, or
+  Gmail labels normalize to the same destination label, the import stops
+  before creating folders or importing messages rather than merging them.
+  The deduplicated All Mail view and Gmail labels may share the archive.
 - Running it again continues where it stopped and adds only new messages.
   Later changes to imported messages, such as reading them, aren't copied.
 - Import checkpoints now distinguish server ports and preserve the username's
@@ -598,8 +602,9 @@ they are obtained again.
 ## Security
 
 - Passwords are stored as bcrypt hashes. Sign-in attempts are throttled by
-  client network and by account, for the web interface, IMAP and SMTP
-  alike.
+  client network and by account, for the web interface, IMAP, SMTP and DAV
+  alike. DAV requests wait for concurrent checks to finish when limiter slots
+  are full, rather than treating those pending checks as failed logins.
 - Two-factor codes work once, and wrong codes are limited to 10 an hour for
   an account. Recovery codes and app passwords are stored only as hashes.
   The authenticator secret is stored readable in the database.

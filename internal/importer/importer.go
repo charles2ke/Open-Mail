@@ -72,6 +72,7 @@ type folder struct {
 	label           string
 	dedup           store.ImportDedup
 	order           int
+	allMail         bool
 }
 
 type importer struct {
@@ -196,7 +197,11 @@ func (im *importer) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing folders: %w", err)
 	}
-	for _, f := range plan(list, im.opts.gmail || caps.Has("X-GM-EXT-1")) {
+	folders := plan(list, im.opts.gmail || caps.Has("X-GM-EXT-1"))
+	if err := im.validateDestinations(ctx, folders); err != nil {
+		return err
+	}
+	for _, f := range folders {
 		mb, err := im.mailbox(ctx, f)
 		if err != nil {
 			return fmt.Errorf("creating the folder %q: %w", f.target, err)
@@ -265,6 +270,7 @@ func plan(list []*imap.ListData, gmail bool) []folder {
 		switch {
 		case has(l, imap.MailboxAttrAll):
 			f.special, f.dedup, f.order = store.SpecialArchive, store.DedupAccount, 3
+			f.allMail = true
 		case has(l, imap.MailboxAttrFlagged) || has(l, imap.MailboxAttrImportant):
 			// Views of messages in other folders.
 			continue
@@ -281,6 +287,49 @@ func plan(list []*imap.ListData, gmail bool) []folder {
 		return cmp.Or(a.order-b.order, strings.Compare(a.name, b.name))
 	})
 	return out
+}
+
+func (im *importer) validateDestinations(ctx context.Context, folders []folder) error {
+	mailboxNames := map[string]string{}
+	mailboxes := map[string]folder{}
+	labels := map[string]folder{}
+	for _, f := range folders {
+		if f.label != "" {
+			key := strings.Map(func(r rune) rune {
+				if r >= 'A' && r <= 'Z' {
+					return r + ('a' - 'A')
+				}
+				return r
+			}, f.label)
+			if previous, ok := labels[key]; ok {
+				return fmt.Errorf("source folders %q and %q map to the same Gmail label %q", previous.name, f.name, f.label)
+			}
+			labels[key] = f
+			continue
+		}
+		if f.allMail {
+			// All Mail is a deduplicated view, not a separate source folder.
+			continue
+		}
+
+		name := f.target
+		if f.special != "" {
+			var ok bool
+			if name, ok = mailboxNames[f.special]; !ok {
+				mb, err := im.st.MailboxBySpecial(ctx, im.user.ID, f.special)
+				if err != nil {
+					return fmt.Errorf("resolving destination for %q: %w", f.name, err)
+				}
+				name = mb.Name
+				mailboxNames[f.special] = name
+			}
+		}
+		if previous, ok := mailboxes[name]; ok {
+			return fmt.Errorf("source folders %q and %q map to the same destination folder %q", previous.name, f.name, name)
+		}
+		mailboxes[name] = f
+	}
+	return nil
 }
 
 // folderName turns the name of a folder on another server into one that is

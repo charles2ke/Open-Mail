@@ -203,13 +203,66 @@ func validateAuthorizingSessionTx(ctx context.Context, tx *sql.Tx, userID int64,
 	return nil
 }
 
-// ResetRecoveryCodes replaces a user's recovery codes.
-func (s *Store) ResetRecoveryCodes(ctx context.Context, userID int64) (recovery []string, err error) {
+// ResetRecoveryCodesConfirmed replaces a user's recovery codes only if the
+// password snapshot, session, and second factor are still valid.
+func (s *Store) ResetRecoveryCodesConfirmed(ctx context.Context, userID int64, passwordHash, code, sessionToken string,
+	policy SessionPolicy) (recovery []string, err error) {
 	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		if err := validateAuthorizingSessionTx(ctx, tx, userID, sessionToken, policy); err != nil {
+			return err
+		}
+		var currentHash string
+		var disabled bool
+		if err := tx.QueryRowContext(ctx, `SELECT password_hash, disabled FROM users WHERE id = ?`, userID).
+			Scan(&currentHash, &disabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidCredentials
+			}
+			return err
+		}
+		if disabled || currentHash != passwordHash {
+			return ErrInvalidCredentials
+		}
+		if err := useSecondFactorTx(ctx, tx, userID, code); err != nil {
+			return err
+		}
 		recovery, err = newRecoveryCodes(ctx, tx, userID)
 		return err
 	})
 	return recovery, err
+}
+
+func useSecondFactorTx(ctx context.Context, tx *sql.Tx, userID int64, code string) error {
+	var secret string
+	var last int64
+	err := tx.QueryRowContext(ctx, `SELECT secret, last_step FROM two_factor WHERE user_id = ? AND enabled = 1`, userID).
+		Scan(&secret, &last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	code = normalizeCode(code)
+	if strings.TrimSpace(code) == "" {
+		return ErrTwoFactorRequired
+	}
+	if step, ok := totp.Match(secret, code, time.Now(), last); ok {
+		_, err := tx.ExecContext(ctx, `UPDATE two_factor SET last_step = ? WHERE user_id = ?`, step, userID)
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ? AND hash = ?`, userID, hashToken(code))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrWrongCode
+	}
+	return nil
 }
 
 func newRecoveryCodes(ctx context.Context, tx *sql.Tx, userID int64) ([]string, error) {
@@ -267,36 +320,8 @@ func (s *Store) DisableTwoFactorConfirmed(ctx context.Context, userID int64, pas
 			return ErrInvalidCredentials
 		}
 
-		var secret string
-		var last int64
-		err = tx.QueryRowContext(ctx, `SELECT secret, last_step FROM two_factor WHERE user_id = ? AND enabled = 1`, userID).
-			Scan(&secret, &last)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
+		if err := useSecondFactorTx(ctx, tx, userID, code); err != nil {
 			return err
-		}
-		code = normalizeCode(code)
-		if strings.TrimSpace(code) == "" {
-			return ErrTwoFactorRequired
-		}
-		if step, ok := totp.Match(secret, code, time.Now(), last); ok {
-			if _, err := tx.ExecContext(ctx, `UPDATE two_factor SET last_step = ? WHERE user_id = ?`, step, userID); err != nil {
-				return err
-			}
-		} else {
-			res, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ? AND hash = ?`, userID, hashToken(code))
-			if err != nil {
-				return err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return ErrWrongCode
-			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM two_factor WHERE user_id = ? AND enabled = 1`, userID); err != nil {
 			return err

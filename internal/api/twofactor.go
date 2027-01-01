@@ -35,12 +35,6 @@ func (a *API) confirmPassword(r *http.Request, c *reqCtx, password string) error
 	return confirmErr(a.auth.VerifyPassword(r.Context(), a.clientAddr(r), c.user.Email, password))
 }
 
-// confirmBoth checks the signed-in user's password and two-factor code.
-func (a *API) confirmBoth(r *http.Request, c *reqCtx, conf confirmation) error {
-	_, _, err := a.auth.LoginWeb(r.Context(), a.clientAddr(r), c.user.Email, conf.Password, conf.Code)
-	return confirmErr(err)
-}
-
 // confirmErr avoids status 401, which means that the session has ended.
 func confirmErr(err error) error {
 	switch {
@@ -111,12 +105,10 @@ func (a *API) resetRecoveryCodes(w http.ResponseWriter, r *http.Request, c *reqC
 	if !c.user.TwoFactor {
 		return badRequest("two-factor authentication is off")
 	}
-	if err := a.confirmBoth(r, c, req); err != nil {
-		return err
-	}
-	codes, err := a.st.ResetRecoveryCodes(r.Context(), c.user.ID)
+	codes, err := a.auth.ResetRecoveryCodes(
+		r.Context(), a.clientAddr(r), c.user.Email, req.Password, req.Code, c.token, a.sessions)
 	if err != nil {
-		return err
+		return confirmErr(err)
 	}
 	a.audit(r, c.user.Email, "2fa.recovery_codes", c.user.Email, "created new recovery codes")
 	return ok(w, map[string][]string{"recovery_codes": codes})

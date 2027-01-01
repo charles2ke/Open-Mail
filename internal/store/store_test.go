@@ -1027,6 +1027,190 @@ func TestAuthorizedTwoFactorMutationsBindVerifiedPassword(t *testing.T) {
 	}
 }
 
+func TestRecoveryCodeReplacementIsAtomic(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "atomic-recovery@example.test")
+	verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupCode, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCodes, err := s.EnableTwoFactor(ctx, u.ID, setupCode, token, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER reject_recovery_code_insert
+		BEFORE INSERT ON recovery_codes BEGIN SELECT RAISE(ABORT, 'recovery code insert rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, verified.PasswordHash, oldCodes[0], token, policy); err == nil {
+		t.Fatal("replacement succeeded despite an insert failure")
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER reject_recovery_code_insert`); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?`, u.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != len(oldCodes) {
+		t.Fatalf("recovery code count after failed replacement = %d, want %d", count, len(oldCodes))
+	}
+	newCodes, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, verified.PasswordHash, oldCodes[0], token, policy)
+	if err != nil {
+		t.Fatalf("retry with the same second factor after rollback: %v", err)
+	}
+	if len(newCodes) != recoveryCodeCount {
+		t.Fatalf("replacement returned %d codes, want %d", len(newCodes), recoveryCodeCount)
+	}
+	if _, err := s.UseSecondFactor(ctx, u.ID, oldCodes[1]); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("old recovery code after replacement = %v, want invalid credentials", err)
+	}
+	if _, err := s.UseSecondFactor(ctx, u.ID, newCodes[0]); err != nil {
+		t.Fatalf("new recovery code after replacement: %v", err)
+	}
+}
+
+func TestStaleRecoveryCodeResetIsRejected(t *testing.T) {
+	setup := func(t *testing.T) (*Store, context.Context, *User, string, string, []string, SessionPolicy) {
+		t.Helper()
+		s := newTestStore(t)
+		ctx := context.Background()
+		u := newTestUser(t, s, "stale-recovery@example.test")
+		verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := SessionPolicy{Lifetime: time.Hour}
+		token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, err := totp.Code(secret, totp.Step(time.Now()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		codes, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, ctx, u, verified.PasswordHash, token, codes, policy
+	}
+	snapshotCodes := func(t *testing.T, s *Store, userID int64) string {
+		t.Helper()
+		rows, err := s.db.QueryContext(context.Background(),
+			`SELECT hash FROM recovery_codes WHERE user_id = ? ORDER BY hash`, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var hashes []string
+		for rows.Next() {
+			var hash string
+			if err := rows.Scan(&hash); err != nil {
+				t.Fatal(err)
+			}
+			hashes = append(hashes, hash)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(hashes, ",")
+	}
+	assertCodesUnchanged := func(t *testing.T, s *Store, userID int64, before string) {
+		t.Helper()
+		if after := snapshotCodes(t, s, userID); after != before {
+			t.Fatalf("recovery codes changed after rejected reset")
+		}
+	}
+
+	t.Run("revoked session", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, codes, policy := setup(t)
+		before := snapshotCodes(t, s, u.ID)
+		if err := s.DeleteSession(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset with revoked session = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("changed password", func(t *testing.T) {
+		s, ctx, u, stalePasswordHash, _, codes, policy := setup(t)
+		if err := s.SetPassword(ctx, u.ID, "replacement horse"); err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, stalePasswordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset with stale password snapshot = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("two-factor re-enrolled", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, oldCodes, policy := setup(t)
+		if err := s.DisableTwoFactorConfirmed(ctx, u.ID, passwordHash, oldCodes[0], token, policy); err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.BeginTwoFactor(ctx, u.ID, token, passwordHash, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setupCode, err := totp.Code(secret, totp.Step(time.Now()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentCodes, err := s.EnableTwoFactor(ctx, u.ID, setupCode, token, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, oldCodes[1], token, policy); !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("reset with a recovery code from the prior enrollment = %v, want wrong code", err)
+		}
+		if len(currentCodes) != recoveryCodeCount {
+			t.Fatalf("re-enrollment returned %d recovery codes, want %d", len(currentCodes), recoveryCodeCount)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("disabled account", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, codes, policy := setup(t)
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.db.ExecContext(ctx, `UPDATE users SET disabled = 1 WHERE id = ?`, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset for disabled account = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+}
+
 func TestFailedDisableCodeDoesNotConsumeSecondFactor(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

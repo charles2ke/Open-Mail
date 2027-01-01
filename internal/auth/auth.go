@@ -45,6 +45,7 @@ type entry struct {
 	failures int
 	start    time.Time // of the window, set by its first failure
 	pending  int       // attempts begun but not ended
+	changed  chan struct{}
 }
 
 // NewLimiter returns a Limiter that allows max failures per window.
@@ -82,6 +83,13 @@ func (l *Limiter) Begin(keys ...string) bool {
 	return true
 }
 
+func (e *entry) notify() {
+	if e.changed != nil {
+		close(e.changed)
+		e.changed = nil
+	}
+}
+
 // End finishes attempts started with Begin, recording a failure for each key
 // if failed is set.
 func (l *Limiter) End(failed bool, keys ...string) {
@@ -108,6 +116,7 @@ func (l *Limiter) End(failed bool, keys ...string) {
 			}
 			e.failures++
 		}
+		e.notify()
 		if e.pending == 0 && l.current(e, now) == 0 {
 			delete(l.entries, k)
 		}
@@ -121,6 +130,7 @@ func (l *Limiter) Reset(keys ...string) {
 	for _, k := range keys {
 		if e := l.entries[k]; e != nil {
 			e.failures = 0
+			e.notify()
 			if e.pending == 0 {
 				delete(l.entries, k)
 			}
@@ -373,6 +383,43 @@ func (a *Authenticator) DisableTwoFactor(ctx context.Context, remote, username, 
 	return operationErr
 }
 
+// ResetRecoveryCodes requires the current password and second factor to
+// authorize the replacement in one store transaction.
+func (a *Authenticator) ResetRecoveryCodes(ctx context.Context, remote, username, password, code, sessionToken string,
+	policy store.SessionPolicy) ([]string, error) {
+	login := email.NormalizeAddress(username)
+	checkCode := strings.TrimSpace(code) != ""
+	if checkCode && !a.byCode.Begin(login) {
+		return nil, ErrThrottled
+	}
+	var recovery []string
+	var operationErr error
+	_, err := a.attempt(ctx, store.SourceWeb, remote, login, func(login string) (*store.User, error) {
+		u, err := a.check(ctx, func() (*store.User, error) {
+			return a.st.Authenticate(ctx, login, password)
+		})
+		if err != nil {
+			return nil, err
+		}
+		recovery, operationErr = a.st.ResetRecoveryCodesConfirmed(ctx, u.ID, u.PasswordHash, code, sessionToken, policy)
+		switch {
+		case errors.Is(operationErr, store.ErrWrongCode):
+			return nil, ErrWrongCode
+		case errors.Is(operationErr, store.ErrTwoFactorRequired):
+			return nil, ErrTwoFactorRequired
+		default:
+			return u, nil
+		}
+	})
+	if checkCode {
+		a.byCode.End(errors.Is(err, ErrWrongCode), login)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return recovery, operationErr
+}
+
 // CreateAppPassword verifies the password under the normal account/IP
 // throttles, then creates the password only if that verified password hash is
 // still current in the insertion transaction.
@@ -399,12 +446,18 @@ func (a *Authenticator) attempt(ctx context.Context, source, remote, username st
 	// The account limit is keyed on the address the store looks up, so that
 	// every spelling of a username that reaches an account shares it.
 	login := email.NormalizeAddress(username)
-	if !a.byIP.Begin(ipKey) {
-		return nil, ErrThrottled
-	}
-	if !a.byLogin.Begin(login) {
-		a.byIP.End(false, ipKey)
-		return nil, ErrThrottled
+	if source == store.SourceDAV {
+		if err := a.beginDAV(ctx, ipKey, login); err != nil {
+			return nil, err
+		}
+	} else {
+		if !a.byIP.Begin(ipKey) {
+			return nil, ErrThrottled
+		}
+		if !a.byLogin.Begin(login) {
+			a.byIP.End(false, ipKey)
+			return nil, ErrThrottled
+		}
 	}
 	failed := false
 	defer func() {
@@ -428,6 +481,83 @@ func (a *Authenticator) attempt(ctx context.Context, source, remote, username st
 		a.auditFailure(ctx, source, remote, login, "wrong two-factor code")
 	}
 	return nil, err
+}
+
+// beginDAV reserves both limits together, waiting only when pending checks
+// occupy the slots. Waiting on an account never holds a network slot.
+func (a *Authenticator) beginDAV(ctx context.Context, ip, login string) error {
+	limits := [2]*Limiter{a.byIP, a.byLogin}
+	keys := [2]string{ip, login}
+	for {
+		limits[0].mu.Lock()
+		limits[1].mu.Lock()
+		if err := ctx.Err(); err != nil {
+			limits[1].mu.Unlock()
+			limits[0].mu.Unlock()
+			return err
+		}
+		var changes [2]<-chan struct{}
+		var delay time.Duration
+		blocked, throttled := false, false
+		for i, l := range limits {
+			e := l.entries[keys[i]]
+			if e == nil {
+				continue
+			}
+			now := l.now()
+			failures := l.current(e, now)
+			if failures >= l.max {
+				throttled = true
+				break
+			}
+			if failures+e.pending >= l.max {
+				blocked = true
+				if e.changed == nil {
+					e.changed = make(chan struct{})
+				}
+				changes[i] = e.changed
+				if failures > 0 {
+					d := e.start.Add(l.window).Sub(now)
+					if delay == 0 || d < delay {
+						delay = d
+					}
+				}
+			}
+		}
+		if !blocked && !throttled {
+			for i, l := range limits {
+				e := l.entries[keys[i]]
+				if e == nil {
+					e = &entry{}
+					l.entries[keys[i]] = e
+				}
+				e.pending++
+			}
+		}
+		limits[1].mu.Unlock()
+		limits[0].mu.Unlock()
+		if throttled {
+			return ErrThrottled
+		}
+		if !blocked {
+			return nil
+		}
+		var timer *time.Timer
+		var expiry <-chan time.Time
+		if delay > 0 {
+			timer = time.NewTimer(delay)
+			expiry = timer.C
+		}
+		select {
+		case <-ctx.Done():
+		case <-changes[0]:
+		case <-changes[1]:
+		case <-expiry:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
 }
 
 // auditFailure records a failed attempt on an existing account. Attempts on
