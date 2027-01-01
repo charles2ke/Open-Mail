@@ -56,8 +56,8 @@ func (c *Clamd) Scan(ctx context.Context, data []byte) (string, error) {
 	// the message is too large, so look for an answer after a failed write.
 	writeErr := send(conn, data)
 	reply, err := bufio.NewReader(io.LimitReader(conn, 4096)).ReadString(0)
-	if reply == "" {
-		if writeErr != nil {
+	if err != nil {
+		if reply == "" && writeErr != nil {
 			return "", writeErr
 		}
 		return "", fmt.Errorf("reading the answer of clamd: %w", err)
