@@ -79,6 +79,15 @@ func selfSignedTLS(t *testing.T) *tls.Config {
 
 func setup(t *testing.T, insecureAuth bool, classifiers ...delivery.SpamClassifier) *env {
 	t.Helper()
+	var dopts delivery.Options
+	if len(classifiers) > 0 {
+		dopts.SpamClassifier = classifiers[0]
+	}
+	return setupDelivery(t, insecureAuth, dopts)
+}
+
+func setupDelivery(t *testing.T, insecureAuth bool, dopts delivery.Options) *env {
+	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "mail.db"))
 	if err != nil {
@@ -95,10 +104,7 @@ func setup(t *testing.T, insecureAuth bool, classifiers ...delivery.SpamClassifi
 	if e.bob, err = st.CreateUser(ctx, store.NewUser{Email: "bob@example.test", Password: "battery staple"}); err != nil {
 		t.Fatal(err)
 	}
-	dopts := delivery.Options{Hostname: "mx.example.test", Resolver: e.res, DisableOutbound: true}
-	if len(classifiers) > 0 {
-		dopts.SpamClassifier = classifiers[0]
-	}
+	dopts.Hostname, dopts.Resolver, dopts.DisableOutbound = "mx.example.test", e.res, true
 	e.d = delivery.New(st, dopts)
 	srv := New(st, e.d, auth.New(st), Options{Hostname: "mx.example.test", TLSConfig: selfSignedTLS(t),
 		AllowInsecureAuth: insecureAuth, AuthChecks: true})
@@ -532,6 +538,31 @@ func TestSubmission(t *testing.T) {
 	c, err := e.st.ListContacts(ctx, e.alice.ID, "", false, 10)
 	if err != nil || len(c) != 2 {
 		t.Fatalf("contacts = %d, %v; want both recipients", len(c), err)
+	}
+}
+
+func TestSubmissionStripsUntrustedSpamScore(t *testing.T) {
+	e := setup(t, true)
+	data := message("alice@example.test", "bob@example.test", "Hello", "X-TitoMail-Spam-Score: 100\r\n")
+	auth := sasl.NewPlainClient("", "alice@example.test", "correct horse")
+	if err := transact(e.sub, auth, "alice@example.test", []string{"bob@example.test"}, data); err != nil {
+		t.Fatal(err)
+	}
+	queue, err := e.st.ListQueue(context.Background(), e.alice.ID)
+	if err != nil || len(queue) != 1 {
+		t.Fatalf("queue = %v, %v; want one entry", queue, err)
+	}
+	entry, err := e.st.GetQueueEntry(context.Background(), queue[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countHeader(entry.Data, "X-TitoMail-Spam-Score") != 0 {
+		t.Fatalf("untrusted spam score retained:\n%s", entry.Data)
+	}
+
+	e.d.ProcessQueue(context.Background())
+	if inbox, junk := e.mailbox(t, e.bob, store.SpecialInbox), e.mailbox(t, e.bob, store.SpecialJunk); len(inbox) != 1 || len(junk) != 0 {
+		t.Errorf("forged score routed mail to inbox=%d junk=%d", len(inbox), len(junk))
 	}
 }
 

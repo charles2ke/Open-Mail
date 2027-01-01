@@ -114,6 +114,7 @@ export const db = {
     quota_bytes: 5 * 1024 * 1024 * 1024,
     created_at: iso(now() - 400 * 86400_000),
     used_bytes: 0,
+    two_factor: false,
   } as User,
   users: [] as User[],
   settings: {

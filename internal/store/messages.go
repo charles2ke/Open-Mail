@@ -373,7 +373,8 @@ func checkQuotaTx(ctx context.Context, tx *sql.Tx, userID, n int64) error {
 	var quota, used int64
 	err := tx.QueryRowContext(ctx, `SELECT quota_bytes,
 		(SELECT COALESCE(SUM(size), 0) FROM messages WHERE user_id = users.id) +
-		(SELECT COALESCE(SUM(length(data) + length(salt) + length(nonce)), 0) FROM secure_messages WHERE user_id = users.id)
+		(SELECT COALESCE(SUM(length(data) + length(salt) + length(nonce)), 0) FROM secure_messages WHERE user_id = users.id) +
+		(SELECT COALESCE(SUM(length(data)), 0) FROM dav_cards WHERE user_id = users.id)
 		FROM users WHERE id = ?`, userID).Scan(&quota, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -831,6 +832,12 @@ func (s *Store) CopyMessages(ctx context.Context, userID, srcID int64, uids []ui
 		if len(msgs) == 0 {
 			return nil
 		}
+		// Some mail apps move messages by copying and deleting them.
+		if srcID != dstID {
+			if err := noteJunkMoveTx(ctx, tx, userID, msgs, dstID); err != nil {
+				return err
+			}
+		}
 		first, err := allocUIDs(ctx, tx, dstID, len(msgs))
 		if err != nil {
 			return err
@@ -869,6 +876,9 @@ func moveTx(ctx context.Context, tx *sql.Tx, emit emitFunc, userID int64, msgs [
 	}
 	if len(todo) == 0 {
 		return nil, nil, nil
+	}
+	if err := noteJunkMoveTx(ctx, tx, userID, todo, dstID); err != nil {
+		return nil, nil, err
 	}
 	first, err := allocUIDs(ctx, tx, dstID, len(todo))
 	if err != nil {

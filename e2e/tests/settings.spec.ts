@@ -35,6 +35,20 @@ test("shows how to set up mail apps", async ({ page }, testInfo) => {
   await snap(page, testInfo, "13-mail-apps");
 });
 
+test("shows DAV credentials when mail listeners are disabled", async ({ page }, testInfo) => {
+  await signIn(page, dave);
+  await page.route("**/.well-known/autoconfig/mail/config-v1.1.xml?*", (route) =>
+    route.fulfill({ contentType: "application/xml", body: "<clientConfig><emailProvider /></clientConfig>" }),
+  );
+  await page.goto("/settings/apps");
+  await expect(page.getByText("Mail apps aren't available")).toBeVisible();
+  await expect(page.locator(".settings-row").filter({ hasText: "Username" }).getByText(dave.email)).toBeVisible();
+  await expect(page.locator(".settings-row").filter({ hasText: "Password" }).getByText(/An app password/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create app password" })).toBeVisible();
+  await expect(page.getByText("Calendar and contacts (CalDAV and CardDAV)")).toBeVisible();
+  await snap(page, testInfo, "13-dav-without-mail");
+});
+
 test("switches to a dark, compact layout that persists", async ({ page }, testInfo) => {
   await signIn(page, dave);
   await page.getByRole("link", { name: "Settings" }).click();

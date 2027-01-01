@@ -370,7 +370,48 @@ const schemaV6 = `
 ALTER TABLE queue ADD COLUMN secure INTEGER NOT NULL DEFAULT 0;
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
+const schemaV7 = `
+-- Two-factor authentication. The secret must be readable to compute codes,
+-- like the DKIM keys; recovery codes and app passwords are only hashes.
+CREATE TABLE two_factor (
+	user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	secret TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	last_step INTEGER NOT NULL DEFAULT 0, -- of the last code used
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE recovery_codes (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	hash TEXT NOT NULL,
+	PRIMARY KEY (user_id, hash)
+) WITHOUT ROWID;
+CREATE TABLE app_passwords (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	hash TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	last_used_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX app_passwords_user ON app_passwords(user_id, hash);
+`
+
+const schemaV12 = `
+-- Bind pending two-factor setups to the session that started them.
+ALTER TABLE two_factor ADD COLUMN setup_token TEXT NOT NULL DEFAULT '';
+`
+
+const schemaV13 = `
+-- Preserve each attendee's scheduling agent when calendar events are stored.
+ALTER TABLE event_attendees ADD COLUMN schedule_agent TEXT NOT NULL DEFAULT 'SERVER';
+`
+
+const schemaV14 = `
+-- Preserve the organizer's scheduling agent when calendar events are stored.
+ALTER TABLE calendar_events ADD COLUMN organizer_schedule_agent TEXT NOT NULL DEFAULT '';
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

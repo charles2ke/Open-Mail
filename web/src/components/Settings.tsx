@@ -15,6 +15,8 @@ import { CopyButton, EmptyState, Spinner } from "./common";
 import { Modal, useDialogs } from "./Dialog";
 import { Editor, type EditorHandle } from "./Editor";
 import { LabelEditor, labelColors } from "./LabelEditor";
+import { SpamFilterSection } from "./Spam";
+import { AppPasswordsSection, TwoFactorSection } from "./TwoFactor";
 import { useToast } from "./Toasts";
 
 const tabs = [
@@ -643,6 +645,7 @@ function FiltersTab() {
           <Plus size={16} /> Create a new filter
         </button>
       </div>
+      <SpamFilterSection />
       {editing && (
         <FilterEditor
           filter={editing}
@@ -1100,7 +1103,7 @@ function AccountTab() {
     try {
       await api.changePassword(pw.current, pw.next);
       setPw({ current: "", next: "", confirm: "" });
-      toast.show({ message: "Password changed. Other browsers were signed out. Update the password in your mail apps too." });
+      toast.show({ message: "Password changed. Other browsers were signed out. App passwords were revoked, so mail apps need a new password too." });
     } catch (err) {
       setPwError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1136,7 +1139,7 @@ function AccountTab() {
         {quota > 0 ? `${formatBytes(user.used_bytes)} of ${formatBytes(quota)} used` : `${formatBytes(user.used_bytes)} used`}
       </Row>
       <form className="settings-form" onSubmit={changePassword}>
-        <Row title="Password" hint="The same password is used in mail apps.">
+        <Row title="Password" hint="Changing it also revokes your app passwords.">
           <div className="stack narrow">
             <label className="field">
               <span>Current password</span>
@@ -1182,6 +1185,7 @@ function AccountTab() {
           </div>
         </Row>
       </form>
+      <TwoFactorSection />
       <SessionsSection />
     </div>
   );
@@ -1328,6 +1332,8 @@ function AppsTab() {
     );
   };
 
+  const davAddress = `${location.origin}/dav/`;
+
   if (q.isPending) return <Spinner />;
   if (q.isError) return <div className="error-text">{q.error.message}</div>;
   return (
@@ -1336,16 +1342,21 @@ function AppsTab() {
         Use TitoMail in Thunderbird, Apple Mail, Outlook, or the mail app on your phone. Many apps set themselves up automatically
         when you enter just your email address and password.
       </p>
+      <Row title="Username">
+        <code>{user.email}</code> <CopyButton text={user.email} />
+      </Row>
+      <Row title="Password">
+        {user.two_factor
+          ? "An app password. Two-factor authentication is on, so your TitoMail password doesn't work in apps."
+          : "An app password, or your TitoMail password (“normal password”)"}
+      </Row>
+      <AppPasswordsSection />
       {servers.length === 0 ? (
         <EmptyState title="Mail apps aren't available">
           <p>This server doesn't offer IMAP or SMTP submission. Ask your administrator.</p>
         </EmptyState>
       ) : (
         <>
-          <Row title="Username">
-            <code>{user.email}</code> <CopyButton text={user.email} />
-          </Row>
-          <Row title="Password">Your TitoMail password (“normal password”)</Row>
           {section("imap", "Incoming mail (IMAP)")}
           {section("smtp", "Outgoing mail (SMTP)")}
           {servers.some((s) => s.socket === "plain") && (
@@ -1354,6 +1365,17 @@ function AppsTab() {
             </p>
           )}
         </>
+      )}
+      <h3>Calendar and contacts (CalDAV and CardDAV)</h3>
+      <p>
+        Sync your calendars and contacts with your phone or computer. Add a CalDAV account and a CardDAV account with this address, the
+        username above and an app password. Changes sync both ways.
+      </p>
+      <Row title="Address">
+        <code>{davAddress}</code> <CopyButton text={davAddress} />
+      </Row>
+      {location.protocol !== "https:" && (
+        <p className="muted small">Calendar and contacts sync needs HTTPS unless your administrator allows insecure sign-in.</p>
       )}
       <p className="muted small">
         Apps that support automatic setup (such as Thunderbird) read{" "}

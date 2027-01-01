@@ -556,10 +556,11 @@ func (s *Store) CalendarByFeed(ctx context.Context, token string) (*Calendar, er
 
 // EventGuest is a guest of an event.
 type EventGuest struct {
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	Optional bool   `json:"optional"`
+	Email         string `json:"email"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	Optional      bool   `json:"optional"`
+	ScheduleAgent string `json:"-"`
 }
 
 // CalendarEvent is a stored event: a single event, a recurring series or
@@ -589,11 +590,12 @@ type CalendarEvent struct {
 	Status  string
 	// Organizer is set for meetings with guests. For invitations,
 	// InvitedAs is the owner's address the invitation was sent to.
-	Organizer     string
-	OrganizerName string
-	InvitedAs     string
-	Guests        []EventGuest
-	Sequence      int
+	Organizer              string
+	OrganizerName          string
+	OrganizerScheduleAgent string
+	InvitedAs              string
+	Guests                 []EventGuest
+	Sequence               int
 	// OOFDecline, OOFMessage and OOFReply configure out-of-office events.
 	OOFDecline string
 	OOFMessage string
@@ -771,6 +773,7 @@ func (e *CalendarEvent) normalizePeople() error {
 		return invalid("invalid organizer address %q", e.Organizer)
 	}
 	e.OrganizerName = oneLine(e.OrganizerName, 200)
+	e.OrganizerScheduleAgent = strings.ToUpper(strings.TrimSpace(e.OrganizerScheduleAgent))
 	e.InvitedAs = email.NormalizeAddress(e.InvitedAs)
 	if len(e.Guests) > MaxEventGuests {
 		return invalid("an event can have at most %d guests", MaxEventGuests)
@@ -787,6 +790,10 @@ func (e *CalendarEvent) normalizePeople() error {
 		}
 		seen[g.Email] = true
 		g.Name = oneLine(g.Name, 200)
+		g.ScheduleAgent = strings.ToUpper(strings.TrimSpace(g.ScheduleAgent))
+		if g.ScheduleAgent == "" {
+			g.ScheduleAgent = "SERVER"
+		}
 		switch g.Status {
 		case PartAccepted, PartDeclined, PartTentative:
 		default:
@@ -876,7 +883,8 @@ func (e *CalendarEvent) Span(start time.Time) (time.Time, time.Time) {
 
 const eventCols = `e.id, e.calendar_id, e.uid, e.recurrence_id, e.kind, e.title, e.description, e.location,
 	e.start_at, e.end_at, e.all_day, e.time_zone, e.rrule, e.exdates, e.busy, e.status, e.organizer,
-	e.organizer_name, e.invited_as, e.sequence, e.oof_decline, e.oof_message, e.oof_reply, e.created_at, e.updated_at`
+	e.organizer_name, e.organizer_schedule_agent, e.invited_as, e.sequence, e.oof_decline, e.oof_message, e.oof_reply,
+	e.created_at, e.updated_at`
 
 func scanEvent(row interface{ Scan(...any) error }) (*CalendarEvent, error) {
 	var e CalendarEvent
@@ -884,7 +892,8 @@ func scanEvent(row interface{ Scan(...any) error }) (*CalendarEvent, error) {
 	var exdates string
 	if err := row.Scan(&e.ID, &e.CalendarID, &e.UID, &rid, &e.Kind, &e.Title, &e.Description, &e.Location,
 		&start, &end, &e.AllDay, &e.TimeZone, &e.RRule, &exdates, &e.Busy, &e.Status, &e.Organizer,
-		&e.OrganizerName, &e.InvitedAs, &e.Sequence, &e.OOFDecline, &e.OOFMessage, &e.OOFReply, &created, &updated); err != nil {
+		&e.OrganizerName, &e.OrganizerScheduleAgent, &e.InvitedAs, &e.Sequence, &e.OOFDecline, &e.OOFMessage,
+		&e.OOFReply, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -927,7 +936,7 @@ func loadGuests(ctx context.Context, q queryer, events []*CalendarEvent) error {
 		ids = append(ids, e.ID)
 	}
 	for _, part := range chunk(ids, 500) {
-		rows, err := q.QueryContext(ctx, `SELECT event_id, email, name, status, optional FROM event_attendees
+		rows, err := q.QueryContext(ctx, `SELECT event_id, email, name, status, optional, schedule_agent FROM event_attendees
 			WHERE event_id IN (`+placeholders(len(part))+`) ORDER BY event_id, pos`, int64Args(part)...)
 		if err != nil {
 			return err
@@ -935,7 +944,7 @@ func loadGuests(ctx context.Context, q queryer, events []*CalendarEvent) error {
 		for rows.Next() {
 			var id int64
 			var g EventGuest
-			if err := rows.Scan(&id, &g.Email, &g.Name, &g.Status, &g.Optional); err != nil {
+			if err := rows.Scan(&id, &g.Email, &g.Name, &g.Status, &g.Optional, &g.ScheduleAgent); err != nil {
 				rows.Close()
 				return err
 			}
@@ -1018,12 +1027,12 @@ func insertEvent(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 	now := nowUnix()
 	res, err := tx.ExecContext(ctx, `INSERT INTO calendar_events(calendar_id, uid, recurrence_id, kind, title, description,
 		location, start_at, end_at, until_at, all_day, time_zone, rrule, exdates, busy, status, organizer, organizer_name,
-		invited_as, sequence, oof_decline, oof_message, oof_reply, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		organizer_schedule_agent, invited_as, sequence, oof_decline, oof_message, oof_reply, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.CalendarID, e.UID, unixOrZero(e.RecurrenceID), e.Kind, e.Title, e.Description, e.Location,
 		e.Start.Unix(), e.End.Unix(), e.untilAt(), boolInt(e.AllDay), e.TimeZone, e.RRule, formatExDates(e.ExDates),
-		boolInt(e.Busy), e.Status, e.Organizer, e.OrganizerName, e.InvitedAs, e.Sequence, e.OOFDecline, e.OOFMessage,
-		boolInt(e.OOFReply), now, now)
+		boolInt(e.Busy), e.Status, e.Organizer, e.OrganizerName, e.OrganizerScheduleAgent, e.InvitedAs, e.Sequence,
+		e.OOFDecline, e.OOFMessage, boolInt(e.OOFReply), now, now)
 	if err != nil {
 		if isUniqueErr(err) {
 			return ErrConflict
@@ -1039,11 +1048,12 @@ func updateEventRow(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 	now := nowUnix()
 	res, err := tx.ExecContext(ctx, `UPDATE calendar_events SET calendar_id = ?, kind = ?, title = ?, description = ?,
 		location = ?, start_at = ?, end_at = ?, until_at = ?, all_day = ?, time_zone = ?, rrule = ?, exdates = ?, busy = ?,
-		status = ?, organizer = ?, organizer_name = ?, invited_as = ?, sequence = ?, oof_decline = ?, oof_message = ?,
-		oof_reply = ?, updated_at = ? WHERE id = ?`,
+		status = ?, organizer = ?, organizer_name = ?, organizer_schedule_agent = ?, invited_as = ?, sequence = ?,
+		oof_decline = ?, oof_message = ?, oof_reply = ?, updated_at = ? WHERE id = ?`,
 		e.CalendarID, e.Kind, e.Title, e.Description, e.Location, e.Start.Unix(), e.End.Unix(), e.untilAt(),
 		boolInt(e.AllDay), e.TimeZone, e.RRule, formatExDates(e.ExDates), boolInt(e.Busy), e.Status, e.Organizer,
-		e.OrganizerName, e.InvitedAs, e.Sequence, e.OOFDecline, e.OOFMessage, boolInt(e.OOFReply), now, e.ID)
+		e.OrganizerName, e.OrganizerScheduleAgent, e.InvitedAs, e.Sequence, e.OOFDecline, e.OOFMessage,
+		boolInt(e.OOFReply), now, e.ID)
 	if err != nil {
 		if isUniqueErr(err) {
 			return ErrConflict
@@ -1062,8 +1072,9 @@ func updateEventRow(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 
 func insertGuests(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 	for i, g := range e.Guests {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO event_attendees(event_id, email, name, status, optional, pos) VALUES (?, ?, ?, ?, ?, ?)`,
-			e.ID, g.Email, g.Name, g.Status, boolInt(g.Optional), i); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO event_attendees(event_id, email, name, status, optional, pos, schedule_agent)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			e.ID, g.Email, g.Name, g.Status, boolInt(g.Optional), i, g.ScheduleAgent); err != nil {
 			return err
 		}
 	}
@@ -1297,6 +1308,17 @@ func (s *Store) SplitSeries(ctx context.Context, seriesID int64, instance time.T
 		if err != nil {
 			return err
 		}
+		var davExtra []byte
+		var hasDAVObject bool
+		if next != nil {
+			err := tx.QueryRowContext(ctx, `SELECT extra FROM dav_events WHERE calendar_id = ? AND uid = ? AND deleted = 0`,
+				e.CalendarID, e.UID).Scan(&davExtra)
+			if err == nil {
+				hasDAVObject = true
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		if e.RRule == "" || !e.RecurrenceID.IsZero() {
 			return invalid("the event does not repeat")
 		}
@@ -1324,6 +1346,12 @@ func (s *Store) SplitSeries(ctx context.Context, seriesID int64, instance time.T
 		if next != nil {
 			if err := insertEvent(ctx, tx, next); err != nil {
 				return err
+			}
+			if hasDAVObject {
+				if _, err := tx.ExecContext(ctx, `UPDATE dav_events SET extra = ? WHERE calendar_id = ? AND uid = ? AND deleted = 0`,
+					davExtra, next.CalendarID, next.UID); err != nil {
+					return err
+				}
 			}
 			calIDs = append(calIDs, next.CalendarID)
 		}

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charles2ke/TitoMail/internal/totp"
 )
 
 func init() { PasswordCost = 4 }
@@ -506,7 +508,10 @@ func TestScheduledQueueMigration(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	u := newTestUser(t, s, "me@example.com")
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE secure_messages; DROP TABLE event_attendees; DROP TABLE calendar_events; DROP TABLE calendar_shares; DROP TABLE calendars;
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER dav_contact_insert; DROP TRIGGER dav_contact_update; DROP TRIGGER dav_contact_delete;
+		DROP TABLE imported_messages; DROP TABLE quarantine; DROP TABLE spam_tokens; DROP TABLE spam_totals; DROP TABLE spam_training;
+		DROP TABLE dav_cards; DROP TABLE dav_events; DROP TABLE dav_clock; DROP TABLE two_factor; DROP TABLE recovery_codes; DROP TABLE app_passwords;
+		DROP TABLE secure_messages; DROP TABLE event_attendees; DROP TABLE calendar_events; DROP TABLE calendar_shares; DROP TABLE calendars;
 		ALTER TABLE queue DROP COLUMN secure; ALTER TABLE queue DROP COLUMN from_verified;
 		DROP TABLE audit_log; ALTER TABLE queue DROP COLUMN spam; ALTER TABLE queue DROP COLUMN sender_verified;
 		ALTER TABLE queue DROP COLUMN scheduled; UPDATE meta SET value = '1' WHERE key = 'schema_version'`); err != nil {
@@ -762,5 +767,482 @@ func TestDatabaseFilesArePrivate(t *testing.T) {
 	}
 	if err := b.Ping(ctx); err != nil {
 		t.Errorf("Ping: %v", err)
+	}
+}
+
+func TestLegacyPendingTwoFactorSetupCannotEnable(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "legacy-2fa@example.test")
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, u.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE two_factor SET setup_token = '' WHERE user_id = ?`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy); err == nil {
+		t.Fatal("legacy unbound pending setup was enabled")
+	}
+	st, err := s.GetTwoFactor(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Enabled {
+		t.Fatal("legacy pending setup changed enabled state")
+	}
+	replacement, err := s.BeginTwoFactor(ctx, u.ID, token, u.PasswordHash, policy)
+	if err != nil {
+		t.Fatalf("replace legacy pending setup: %v", err)
+	}
+	if replacement == "" {
+		t.Fatal("replacement setup returned an empty secret")
+	}
+}
+
+func TestEnrollmentRequiresCurrentValidSession(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*testing.T, *Store, *User, *User, string)
+	}{
+		{
+			name: "revoked",
+			change: func(t *testing.T, s *Store, _ *User, _ *User, token string) {
+				t.Helper()
+				if err := s.DeleteSession(context.Background(), token); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "wrong owner",
+			change: func(t *testing.T, s *Store, _ *User, other *User, token string) {
+				t.Helper()
+				if _, err := s.db.Exec(`UPDATE sessions SET user_id = ? WHERE id = ?`, other.ID, hashToken(token)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "disabled account",
+			change: func(t *testing.T, s *Store, u *User, _ *User, _ string) {
+				t.Helper()
+				if _, err := s.db.Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, u.ID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "lifetime expired",
+			change: func(t *testing.T, s *Store, _ *User, _ *User, token string) {
+				t.Helper()
+				old := time.Now().Add(-25 * time.Hour).Unix()
+				if _, err := s.db.Exec(`UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?`,
+					old, time.Now().Add(time.Hour).Unix(), hashToken(token)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "idle timeout expired",
+			change: func(t *testing.T, s *Store, _ *User, _ *User, token string) {
+				t.Helper()
+				old := time.Now().Add(-5 * time.Hour).Unix()
+				if _, err := s.db.Exec(`UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?`,
+					old, time.Now().Add(time.Hour).Unix(), hashToken(token)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			ctx := context.Background()
+			u := newTestUser(t, s, "enroll@example.test")
+			other := newTestUser(t, s, "other@example.test")
+			policy := SessionPolicy{Lifetime: 24 * time.Hour, IdleTimeout: 4 * time.Hour}
+			token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret, err := s.BeginTwoFactor(ctx, u.ID, token, u.PasswordHash, policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, err := totp.Code(secret, totp.Step(time.Now()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.change(t, s, u, other, token)
+			if _, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy); !errors.Is(err, ErrInvalidCredentials) {
+				t.Fatalf("enable after %s change = %v, want invalid credentials", tt.name, err)
+			}
+			status, err := s.GetTwoFactor(ctx, u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.Enabled {
+				t.Fatal("two-factor authentication enabled with an invalid session")
+			}
+		})
+	}
+}
+
+func TestEnrollmentBindingTracksPasswordWithoutPersistingHash(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "password-bound-enroll@example.test")
+	verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binding string
+	if err := s.db.QueryRowContext(ctx, `SELECT setup_token FROM two_factor WHERE user_id = ?`, u.ID).Scan(&binding); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(binding, verified.PasswordHash) {
+		t.Fatal("pending enrollment persisted the raw password hash")
+	}
+	if !strings.Contains(binding, hashToken(verified.PasswordHash)) {
+		t.Fatal("pending enrollment is not bound to the password-hash fingerprint")
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This lower-level reset retains the current web session.
+	if err := s.SetPassword(ctx, u.ID, "changed password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy); err == nil {
+		t.Fatal("enrollment enabled after the confirmed password changed")
+	}
+	status, err := s.GetTwoFactor(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Enabled {
+		t.Fatal("password change did not invalidate pending enrollment")
+	}
+}
+
+func TestAuthorizedTwoFactorMutationsBindVerifiedPassword(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "atomic-authorization@example.test")
+	verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPassword(ctx, u.ID, "new correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CreateAppPassword(ctx, u.ID, "Phone", verified.PasswordHash, token, policy); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("app password with stale verified password = %v, want invalid credentials", err)
+	}
+	appPasswords, err := s.ListAppPasswords(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(appPasswords) != 0 {
+		t.Fatalf("stale authorization created app passwords: %+v", appPasswords)
+	}
+
+	verified, err = s.Authenticate(ctx, u.Email, "new correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSession(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CreateAppPassword(ctx, u.ID, "Revoked session", verified.PasswordHash, token, policy); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("app password with revoked session = %v, want invalid credentials", err)
+	}
+	token, _, err = s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPassword(ctx, u.ID, "latest correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableTwoFactorConfirmed(ctx, u.ID, verified.PasswordHash, code, token, policy); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("disable with stale verified password = %v, want invalid credentials", err)
+	}
+	current, err := s.Authenticate(ctx, u.Email, "latest correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSession(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	validCode, err := totp.Code(secret, totp.Step(time.Now())+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableTwoFactorConfirmed(ctx, u.ID, current.PasswordHash, validCode, token, policy); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("disable with revoked session = %v, want invalid credentials", err)
+	}
+	status, err := s.GetTwoFactor(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Enabled {
+		t.Fatal("stale password authorization disabled two-factor authentication")
+	}
+}
+
+func TestRecoveryCodeReplacementIsAtomic(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "atomic-recovery@example.test")
+	verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupCode, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCodes, err := s.EnableTwoFactor(ctx, u.ID, setupCode, token, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER reject_recovery_code_insert
+		BEFORE INSERT ON recovery_codes BEGIN SELECT RAISE(ABORT, 'recovery code insert rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, verified.PasswordHash, oldCodes[0], token, policy); err == nil {
+		t.Fatal("replacement succeeded despite an insert failure")
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER reject_recovery_code_insert`); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?`, u.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != len(oldCodes) {
+		t.Fatalf("recovery code count after failed replacement = %d, want %d", count, len(oldCodes))
+	}
+	newCodes, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, verified.PasswordHash, oldCodes[0], token, policy)
+	if err != nil {
+		t.Fatalf("retry with the same second factor after rollback: %v", err)
+	}
+	if len(newCodes) != recoveryCodeCount {
+		t.Fatalf("replacement returned %d codes, want %d", len(newCodes), recoveryCodeCount)
+	}
+	if _, err := s.UseSecondFactor(ctx, u.ID, oldCodes[1]); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("old recovery code after replacement = %v, want invalid credentials", err)
+	}
+	if _, err := s.UseSecondFactor(ctx, u.ID, newCodes[0]); err != nil {
+		t.Fatalf("new recovery code after replacement: %v", err)
+	}
+}
+
+func TestStaleRecoveryCodeResetIsRejected(t *testing.T) {
+	setup := func(t *testing.T) (*Store, context.Context, *User, string, string, []string, SessionPolicy) {
+		t.Helper()
+		s := newTestStore(t)
+		ctx := context.Background()
+		u := newTestUser(t, s, "stale-recovery@example.test")
+		verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := SessionPolicy{Lifetime: time.Hour}
+		token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, err := totp.Code(secret, totp.Step(time.Now()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		codes, err := s.EnableTwoFactor(ctx, u.ID, code, token, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, ctx, u, verified.PasswordHash, token, codes, policy
+	}
+	snapshotCodes := func(t *testing.T, s *Store, userID int64) string {
+		t.Helper()
+		rows, err := s.db.QueryContext(context.Background(),
+			`SELECT hash FROM recovery_codes WHERE user_id = ? ORDER BY hash`, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var hashes []string
+		for rows.Next() {
+			var hash string
+			if err := rows.Scan(&hash); err != nil {
+				t.Fatal(err)
+			}
+			hashes = append(hashes, hash)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(hashes, ",")
+	}
+	assertCodesUnchanged := func(t *testing.T, s *Store, userID int64, before string) {
+		t.Helper()
+		if after := snapshotCodes(t, s, userID); after != before {
+			t.Fatalf("recovery codes changed after rejected reset")
+		}
+	}
+
+	t.Run("revoked session", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, codes, policy := setup(t)
+		before := snapshotCodes(t, s, u.ID)
+		if err := s.DeleteSession(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset with revoked session = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("changed password", func(t *testing.T) {
+		s, ctx, u, stalePasswordHash, _, codes, policy := setup(t)
+		if err := s.SetPassword(ctx, u.ID, "replacement horse"); err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, stalePasswordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset with stale password snapshot = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("two-factor re-enrolled", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, oldCodes, policy := setup(t)
+		if err := s.DisableTwoFactorConfirmed(ctx, u.ID, passwordHash, oldCodes[0], token, policy); err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.BeginTwoFactor(ctx, u.ID, token, passwordHash, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setupCode, err := totp.Code(secret, totp.Step(time.Now()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentCodes, err := s.EnableTwoFactor(ctx, u.ID, setupCode, token, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, oldCodes[1], token, policy); !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("reset with a recovery code from the prior enrollment = %v, want wrong code", err)
+		}
+		if len(currentCodes) != recoveryCodeCount {
+			t.Fatalf("re-enrollment returned %d recovery codes, want %d", len(currentCodes), recoveryCodeCount)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+
+	t.Run("disabled account", func(t *testing.T) {
+		s, ctx, u, passwordHash, token, codes, policy := setup(t)
+		before := snapshotCodes(t, s, u.ID)
+		if _, err := s.db.ExecContext(ctx, `UPDATE users SET disabled = 1 WHERE id = ?`, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ResetRecoveryCodesConfirmed(ctx, u.ID, passwordHash, codes[0], token, policy); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset for disabled account = %v, want invalid credentials", err)
+		}
+		assertCodesUnchanged(t, s, u.ID, before)
+	})
+}
+
+func TestFailedDisableCodeDoesNotConsumeSecondFactor(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "atomic-code@example.test")
+	verified, err := s.Authenticate(ctx, u.Email, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := SessionPolicy{Lifetime: time.Hour}
+	token, _, err := s.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := s.BeginTwoFactor(ctx, u.ID, token, verified.PasswordHash, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupCode, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTwoFactor(ctx, u.ID, setupCode, token, policy); err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now())+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableTwoFactorConfirmed(ctx, u.ID, verified.PasswordHash, "wrong", token, policy); !errors.Is(err, ErrWrongCode) {
+		t.Fatalf("disable with wrong code = %v, want ErrWrongCode", err)
+	}
+	if err := s.DisableTwoFactorConfirmed(ctx, u.ID, verified.PasswordHash, code, token, policy); err != nil {
+		t.Fatalf("disable with valid code after wrong guess: %v", err)
 	}
 }

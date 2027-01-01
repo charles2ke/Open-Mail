@@ -1,7 +1,7 @@
 // The API of the demo: answers the requests the web interface makes to the
 // server, from the in-memory data.
 
-import type { Alias, AuditPage, Contact, DNSRecord, Domain, Filter, PartStatus, SessionInfo, Settings, Thread, Upload, User, WebSession } from "../types";
+import type { Alias, AppPassword, AuditPage, Contact, DNSRecord, Domain, Filter, PartStatus, Quarantined, SessionInfo, Settings, SpamFilter, SpamSettings, Thread, Upload, User, WebSession } from "../types";
 import * as cal from "./calendar";
 import { audit, db, hostname, iso, myAddresses, newId, now, publish, version } from "./db";
 import { HttpError } from "./http";
@@ -284,6 +284,42 @@ route("POST /api/account/password", (r) => {
   audit("password_change", db.user.email);
   return noContent();
 });
+let appPasswords: AppPassword[] = [];
+const demoCode = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n * 4)), (b, i) => (i && i % 4 === 0 ? "-" : "") + "abcdefghijklmnopqrstuvwxyz234567"[b % 32]).join("");
+const spamFilter = { spam: 14, ham: 32 };
+const spamFilterView = (): SpamFilter => ({
+  ...spamFilter,
+  required: 10,
+  ready: spamFilter.spam >= 10 && spamFilter.ham >= 10,
+  enabled: spamSettings.enabled,
+});
+route("GET /api/spam", spamFilterView);
+route("POST /api/spam/train", () => {
+  Object.assign(spamFilter, { spam: Math.max(spamFilter.spam, 14), ham: Math.max(spamFilter.ham, 32) });
+  return spamFilterView();
+});
+route("DELETE /api/spam", () => {
+  Object.assign(spamFilter, { spam: 0, ham: 0 });
+  return spamFilterView();
+});
+
+route("GET /api/account/2fa", () => ({ enabled: false, recovery_codes: 0 }));
+route("POST /api/account/2fa/setup", () => {
+  throw new HttpError(400, "two-factor authentication isn't available in the demo");
+});
+route("GET /api/account/app-passwords", () => appPasswords);
+route("POST /api/account/app-passwords", (r) => {
+  const name = String(r.body.name ?? "").trim();
+  if (!name) throw new HttpError(400, "the app password needs a name");
+  const p = { id: newId(), name, created_at: iso(now()), last_used_at: null };
+  appPasswords = [p, ...appPasswords];
+  audit("app_password.create", db.user.email);
+  return json({ app_password: p, secret: demoCode(5) }, 201);
+});
+route("DELETE /api/account/app-passwords/{id}", (r) => {
+  appPasswords = appPasswords.filter((p) => p.id !== id(r));
+  return noContent();
+});
 const sessionView = (): WebSession[] => db.sessions.map((s) => ({ ...s, current: s.id === "current" }));
 route("GET /api/account/sessions", () => sessionView());
 route("DELETE /api/account/sessions", () => {
@@ -447,6 +483,7 @@ route("POST /api/admin/users", (r) => {
     quota_bytes: Number(r.body.quota_bytes) || 0,
     created_at: iso(now()),
     used_bytes: 0,
+    two_factor: false,
   };
   db.users.push(u);
   audit("user_create", email);
@@ -519,6 +556,40 @@ route("DELETE /api/admin/queue/{id}", (r) => {
   audit("queue_delete", e.mail_from, e.subject);
   return noContent();
 });
+let spamSettings: SpamSettings = { enabled: true, threshold: 5 };
+route("GET /api/admin/spam", () => (requireAdmin(), spamSettings));
+route("PUT /api/admin/spam", (r) => {
+  requireAdmin();
+  const threshold = Number(r.body.threshold);
+  if (!(threshold >= 1 && threshold <= 20)) throw new HttpError(400, "the threshold must be between 1 and 20");
+  spamSettings = { enabled: !!r.body.enabled, threshold };
+  audit("spam.settings", "", spamSettings.enabled ? `threshold ${threshold.toFixed(1)}` : "off");
+  return spamSettings;
+});
+let quarantine: Quarantined[] = [
+  {
+    id: newId(),
+    created_at: iso(now() - 5 * 3600_000),
+    virus: "Win.Trojan.Agent",
+    remote: "198.51.100.23",
+    mail_from: "billing@invoices.example",
+    from: "billing@invoices.example",
+    recipients: ["sam@example.com"],
+    subject: "Overdue invoice 88213",
+    size: 184_320,
+  },
+];
+route("GET /api/admin/quarantine", () => (requireAdmin(), { scanner: true, messages: quarantine }));
+const removeQuarantined = (r: Req, action: string) => {
+  requireAdmin();
+  const m = quarantine.find((x) => x.id === id(r));
+  if (!m) throw new HttpError(404, "not found");
+  quarantine = quarantine.filter((x) => x !== m);
+  audit(action, m.recipients.join(", "), m.virus);
+  return { ok: true };
+};
+route("POST /api/admin/quarantine/{id}/release", (r) => removeQuarantined(r, "quarantine.release"));
+route("DELETE /api/admin/quarantine/{id}", (r) => removeQuarantined(r, "quarantine.delete"));
 route("GET /api/admin/audit", (r) => {
   requireAdmin();
   const q = (r.query.get("q") ?? "").toLowerCase();

@@ -76,12 +76,18 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	if err != nil {
 		return nil, err
 	}
+	if err := d.scanOutgoing(ctx, u.Email, sentRaw); err != nil {
+		return nil, err
+	}
 	wire := o
 	if req.Wire != nil {
 		wire = req.Wire
 	}
 	wireRaw, err := wire.Build(false)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.scanOutgoing(ctx, u.Email, wireRaw); err != nil {
 		return nil, err
 	}
 	sentBox, err := d.st.MailboxBySpecial(ctx, u.ID, store.SpecialSent)
@@ -140,6 +146,9 @@ func (d *Deliverer) Submit(ctx context.Context, u *store.User, mailFrom string, 
 	}
 	if p == nil {
 		p = email.Parse(raw)
+	}
+	if err := d.scanOutgoing(ctx, u.Email, raw); err != nil {
+		return 0, err
 	}
 	id, err := d.st.Enqueue(ctx, &store.QueueEntry{
 		UserID: u.ID, MailFrom: email.NormalizeAddress(mailFrom), MessageID: p.MessageID, Subject: p.Subject, Data: raw,

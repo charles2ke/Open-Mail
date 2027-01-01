@@ -320,6 +320,31 @@ func TestPutEventsReplace(t *testing.T) {
 	}
 }
 
+func TestOrganizerScheduleAgentPersistence(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	u := newTestUser(t, s, "me@example.com")
+	cal, _ := s.DefaultCalendarID(ctx, u.ID)
+	at := time.Date(2025, 6, 2, 9, 0, 0, 0, time.UTC)
+	e := &CalendarEvent{CalendarID: cal, Organizer: "me@example.com", OrganizerScheduleAgent: " client ",
+		Start: at, End: at.Add(time.Hour), Guests: []EventGuest{{Email: "guest@example.org", ScheduleAgent: "CLIENT"}}}
+	if err := s.CreateCalendarEvent(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetCalendarEvent(ctx, e.ID)
+	if err != nil || got.OrganizerScheduleAgent != "CLIENT" || got.Guest("guest@example.org").ScheduleAgent != "CLIENT" {
+		t.Fatalf("created event scheduling agents: %+v, %v", got, err)
+	}
+	got.OrganizerScheduleAgent = "NONE"
+	if err := s.UpdateCalendarEvent(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetCalendarEvent(ctx, e.ID)
+	if err != nil || got.OrganizerScheduleAgent != "NONE" {
+		t.Fatalf("updated organizer scheduling agent: %+v, %v", got, err)
+	}
+}
+
 func TestOutOfOfficeLookups(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

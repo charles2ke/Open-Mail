@@ -1,7 +1,6 @@
 package api
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -150,10 +149,7 @@ func (a *API) changePassword(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 		return err
 	}
 	ctx := r.Context()
-	if _, err := a.auth.Login(ctx, store.SourceWeb, a.clientAddr(r), c.user.Email, req.Current); err != nil {
-		if errors.Is(err, store.ErrInvalidCredentials) {
-			return errStatus(http.StatusForbidden, "your current password is incorrect")
-		}
+	if err := a.confirmPassword(r, c, req.Current); err != nil {
 		return err
 	}
 	var auditEntry store.AuditEntry

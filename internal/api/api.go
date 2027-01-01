@@ -47,6 +47,9 @@ type Options struct {
 	SessionLifetime, SessionIdleTimeout time.Duration
 	MaxUploadBytes                      int64
 	MaxMessageBytes                     int64
+	// AllowInsecureAuth lets calendar and contacts apps sign in without
+	// HTTPS.
+	AllowInsecureAuth bool
 	// SetupToken enables first-run setup when no users exist yet.
 	SetupToken string
 	// TLS reports whether the mail ports offer TLS.
@@ -310,6 +313,7 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var he *httpError
 	var ve *store.ValidationError
 	var mbe *http.MaxBytesError
+	var infected *delivery.VirusError
 	switch {
 	case errors.As(err, &he):
 		writeError(w, he.status, he.msg)
@@ -329,6 +333,12 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrThrottled):
 		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, auth.ErrWrongCode), errors.Is(err, store.ErrWrongCode):
+		writeError(w, http.StatusBadRequest, "that code is not correct or was already used")
+	case errors.Is(err, delivery.ErrVirusScan):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.As(err, &infected):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, delivery.ErrNoRecipients):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
@@ -463,7 +473,10 @@ func (a *API) routes() {
 	a.handleAdmin("GET /api/admin/audit", a.adminAudit)
 
 	a.calendarRoutes()
+	a.davRoutes()
 	a.secureRoutes()
+	a.twoFactorRoutes()
+	a.spamRoutes()
 
 	a.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such API endpoint")

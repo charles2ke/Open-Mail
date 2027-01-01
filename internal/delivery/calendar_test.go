@@ -3,6 +3,7 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -319,6 +320,276 @@ func TestCalendarMessageTrust(t *testing.T) {
 	deliver(reply("carol@other.test", ical.Accepted), true, false)
 	if g := series(t, st, rows[0].CalendarID, rows[0].UID)[0].Guest("carol@other.test"); g.Status != store.PartAccepted {
 		t.Errorf("carol's reply not applied: %s", g.Status)
+	}
+}
+
+func TestGeneratedIMIPRequiresSuccessfulVirusScan(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	scanner := &recordingVirusScanner{err: errors.New("scanner unavailable")}
+	d := New(st, Options{VirusScanner: scanner})
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	rows := meeting(t, st, alice, "Planning", start, "bob@example.test")
+
+	err := d.NotifyGuests(ctx, alice, nil, rows, time.Time{})
+	if !errors.Is(err, ErrVirusScan) {
+		t.Fatalf("NotifyGuests() error = %v, want ErrVirusScan", err)
+	}
+	if len(scanner.scans) != 1 || !bytes.Contains(scanner.scans[0], []byte("METHOD:REQUEST")) {
+		t.Fatalf("generated invitation was not scanned: %q", scanner.scans)
+	}
+	if q, err := st.ListQueue(ctx, alice.ID); err != nil || len(q) != 0 {
+		t.Fatalf("unscanned invitation queued entries %v, error %v", q, err)
+	}
+}
+
+func TestGeneratedIMIPStripsScheduleAgent(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	d := New(st, Options{})
+	at := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	ev := &ical.Event{UID: "agent-test", Summary: "Planning", Start: at, End: at.Add(time.Hour),
+		Organizer: &ical.Attendee{Email: alice.Email, ScheduleAgent: "CLIENT"},
+		Attendees: []ical.Attendee{{Email: "bob@example.test", PartStat: ical.NeedsAction, ScheduleAgent: "NONE"}}}
+	if err := d.sendIMIP(ctx, alice, email.Address{Address: alice.Email}, imipMessage{
+		to: store.EventGuest{Email: "bob@example.test"}, method: MethodRequest, events: []*ical.Event{ev},
+		subject: "Invitation: Planning", intro: "You are invited.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q := queued(t, st, alice)
+	if len(q) != 1 || bytes.Contains(q[0].Data, []byte("SCHEDULE-AGENT")) {
+		t.Fatalf("outgoing iMIP retained SCHEDULE-AGENT: %+v", q)
+	}
+}
+
+func TestNotifyGuestsUsesAttendeeScheduleAgent(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	d := New(st, Options{})
+	at := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	rows := meeting(t, st, alice, "Planning", at, "bob@example.test")
+	rows[0].Guests[0].ScheduleAgent = "CLIENT"
+	if err := st.UpdateCalendarEvent(ctx, rows[0]); err != nil {
+		t.Fatal(err)
+	}
+	rows = series(t, st, rows[0].CalendarID, rows[0].UID)
+	if err := d.NotifyGuests(ctx, alice, nil, rows, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := st.ListQueue(ctx, alice.ID); err != nil || len(q) != 0 {
+		t.Fatalf("server sent invitation to client-scheduled attendee: %+v, %v", q, err)
+	}
+}
+
+func TestInvitationCopiesExcludeClientManagedOverrides(t *testing.T) {
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	clientRID, noneRID, serverRID := start.AddDate(0, 0, 7), start.AddDate(0, 0, 14), start.AddDate(0, 0, 21)
+	master := &store.CalendarEvent{Start: start, End: start.Add(time.Hour), RRule: "FREQ=WEEKLY",
+		ExDates: []time.Time{clientRID}, Guests: []store.EventGuest{{Email: "bob@example.test"}}}
+	override := func(rid time.Time, agent string) *store.CalendarEvent {
+		return &store.CalendarEvent{Start: rid, End: rid.Add(time.Hour), RecurrenceID: rid,
+			Guests: []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: agent}}}
+	}
+	rows := []*store.CalendarEvent{master, override(clientRID, "CLIENT"), override(noneRID, "NONE"), override(serverRID, "server")}
+	evs := invitationCopies(rows, "bob@example.test")
+	if len(evs) != 2 || !evs[1].RecurrenceID.Equal(serverRID) {
+		t.Fatalf("server-managed events: %+v", evs)
+	}
+	if len(evs[0].ExDates) != 2 || !slices.ContainsFunc(evs[0].ExDates, clientRID.Equal) ||
+		!slices.ContainsFunc(evs[0].ExDates, noneRID.Equal) || len(master.ExDates) != 1 {
+		t.Fatalf("recipient exclusions: %v; stored exclusions: %v", evs[0].ExDates, master.ExDates)
+	}
+	master.Guests[0].ScheduleAgent = "CLIENT"
+	evs = invitationCopies(rows, "bob@example.test")
+	if len(evs) != 1 || !evs[0].RecurrenceID.Equal(serverRID) {
+		t.Fatalf("client-managed master: %+v", evs)
+	}
+}
+
+func TestNotifyGuestsCancelInstanceUsesOverrideAgents(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		override    bool
+		recipients  []string
+		wantSummary string
+	}{
+		{"master", false, []string{"carol@example.test", "dave@example.test"}, "Master"},
+		{"override", true, []string{"bob@example.test"}, "Moved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newStore(t)
+			alice := newUser(t, st, "alice@example.test")
+			d := New(st, Options{})
+			start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+			rid := start.AddDate(0, 0, 7)
+			master := &store.CalendarEvent{UID: "mixed", Title: "Master", Start: start, End: start.Add(time.Hour),
+				RRule: "FREQ=WEEKLY", Organizer: alice.Email, Sequence: 2,
+				Guests: []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: "CLIENT"},
+					{Email: "carol@example.test", ScheduleAgent: "SERVER"}, {Email: "dave@example.test"}}}
+			before := []*store.CalendarEvent{master}
+			if tc.override {
+				moved := *master
+				moved.RecurrenceID, moved.RRule, moved.Title = rid, "", "Moved"
+				moved.Start, moved.End = rid.Add(time.Hour), rid.Add(2*time.Hour)
+				moved.Guests = []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: "SERVER"},
+					{Email: "carol@example.test", ScheduleAgent: "NONE"}}
+				before = append(before, &moved)
+			}
+			if err := d.NotifyGuests(ctx, alice, before, []*store.CalendarEvent{master}, rid); err != nil {
+				t.Fatal(err)
+			}
+			q := queued(t, st, alice)
+			var recipients []string
+			for _, entry := range q {
+				recipients = append(recipients, entry.Rcpts[0].Rcpt)
+				data := CalendarPart(entry.Data, email.Parse(entry.Data))
+				cal, err := ical.ParseCalendar(data, time.UTC)
+				if err != nil || len(cal.Events) != 1 {
+					t.Fatalf("calendar: %+v, %v", cal, err)
+				}
+				ev := cal.Events[0]
+				if ev.Summary != tc.wantSummary || !ev.RecurrenceID.Equal(rid) || ev.Status != "CANCELLED" {
+					t.Errorf("cancellation event: %+v", ev)
+				}
+			}
+			slices.Sort(recipients)
+			if !slices.Equal(recipients, tc.recipients) {
+				t.Fatalf("recipients: %v, want %v", recipients, tc.recipients)
+			}
+		})
+	}
+}
+
+func TestNotifyGuestsKeepsRecipientSpecificTransitions(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	d := New(st, Options{})
+	at := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	before := meeting(t, st, alice, "Planning", at, "bob@example.test")
+	before[0].OrganizerScheduleAgent = "CLIENT"
+	if err := st.UpdateCalendarEvent(ctx, before[0]); err != nil {
+		t.Fatal(err)
+	}
+	after := series(t, st, before[0].CalendarID, before[0].UID)
+	if err := d.NotifyGuests(ctx, alice, nil, after, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	updated := *after[0]
+	updated.Title = "Planning revised"
+	if err := st.UpdateCalendarEvent(ctx, &updated); err != nil {
+		t.Fatal(err)
+	}
+	next := series(t, st, after[0].CalendarID, after[0].UID)
+	if err := d.NotifyGuests(ctx, alice, after, next, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteCalendarEvent(ctx, next[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.NotifyGuests(ctx, alice, next, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	got := subjects(queued(t, st, alice), queueSubject)
+	if len(got) != 3 || !strings.HasPrefix(got[0], "Canceled event: Planning revised @ ") ||
+		!strings.HasPrefix(got[1], "Invitation: Planning @ ") || !strings.HasPrefix(got[2], "Updated invitation: Planning revised @ ") {
+		t.Fatalf("recipient-specific scheduling transitions: %q", got)
+	}
+}
+
+func TestSendReplyHonorsOrganizerScheduleAgent(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	bob := newUser(t, st, "bob@example.test")
+	d := New(st, Options{})
+	calID, _ := st.DefaultCalendarID(ctx, bob.ID)
+	at := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	inv := &store.CalendarEvent{CalendarID: calID, UID: "client-reply", Title: "Planning", Start: at, End: at.Add(time.Hour),
+		Organizer: "alice@example.test", OrganizerScheduleAgent: "CLIENT", InvitedAs: bob.Email,
+		Guests: []store.EventGuest{{Email: bob.Email, Status: store.PartAccepted}}}
+	if err := st.CreateCalendarEvent(ctx, inv); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SendReply(ctx, bob, inv, store.PartAccepted, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := st.ListQueue(ctx, bob.ID); err != nil || len(q) != 0 {
+		t.Fatalf("server replied despite organizer CLIENT agent: %+v, %v", q, err)
+	}
+	inv.OrganizerScheduleAgent = "SERVER"
+	inv.Guest(bob.Email).ScheduleAgent = "CLIENT"
+	if err := d.SendReply(ctx, bob, inv, store.PartAccepted, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := st.ListQueue(ctx, bob.ID); err != nil || len(q) != 1 {
+		t.Fatalf("organizer SERVER reply was suppressed by attendee agent: %+v, %v", q, err)
+	}
+}
+
+func TestApplyRequestIgnoresRemoteSchedulingAgents(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	bob := newUser(t, st, "bob@example.test")
+	d := New(st, Options{})
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	ev := icalEvent("remote-agents", "alice@example.test", 0, start, bob.Email)
+	ev.Organizer.ScheduleAgent = "CLIENT"
+	ev.Attendees[0].ScheduleAgent = "NONE"
+	cal := &ical.Calendar{Method: MethodRequest, Events: []*ical.Event{ev}}
+	row, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false)
+	if err != nil || row == nil {
+		t.Fatalf("new invitation: %+v, %v", row, err)
+	}
+	if row.OrganizerScheduleAgent != "" || (row.Guest(bob.Email).ScheduleAgent != "" && row.Guest(bob.Email).ScheduleAgent != "SERVER") {
+		t.Fatalf("remote policy persisted: %+v", row)
+	}
+	if err := d.SendReply(ctx, bob, row, store.PartAccepted, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if q := queued(t, st, bob); len(q) != 1 {
+		t.Fatalf("reply suppressed: %+v", q)
+	}
+	row.OrganizerScheduleAgent = "NONE"
+	row.Guest(bob.Email).ScheduleAgent = "CLIENT"
+	if err := st.UpdateCalendarEvent(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	ev.Sequence++
+	ev.Organizer.ScheduleAgent = "SERVER"
+	ev.Attendees[0].ScheduleAgent = "SERVER"
+	row, err = d.ApplyRequest(ctx, bob, "alice@example.test", cal, false)
+	if err != nil || row == nil || row.OrganizerScheduleAgent != "NONE" || row.Guest(bob.Email).ScheduleAgent != "CLIENT" {
+		t.Fatalf("local policy not preserved: %+v, %v", row, err)
+	}
+	ev.RRule = "FREQ=WEEKLY"
+	override := *ev
+	override.RecurrenceID = start.AddDate(0, 0, 7)
+	override.Start, override.End = override.RecurrenceID, override.RecurrenceID.Add(time.Hour)
+	override.RRule = ""
+	cal.Events = append(cal.Events, &override)
+	if _, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false); err != nil {
+		t.Fatal(err)
+	}
+	rows := series(t, st, row.CalendarID, row.UID)
+	if len(rows) != 2 || rows[1].OrganizerScheduleAgent != "NONE" || rows[1].Guest(bob.Email).ScheduleAgent != "CLIENT" {
+		t.Fatalf("new override did not inherit local policy: %+v", rows)
+	}
+	rows[1].OrganizerScheduleAgent = "CLIENT"
+	rows[1].Guest(bob.Email).ScheduleAgent = "NONE"
+	if err := st.UpdateCalendarEvent(ctx, rows[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false); err != nil {
+		t.Fatal(err)
+	}
+	rows = series(t, st, row.CalendarID, row.UID)
+	if len(rows) != 2 || rows[1].OrganizerScheduleAgent != "CLIENT" || rows[1].Guest(bob.Email).ScheduleAgent != "NONE" {
+		t.Fatalf("override policy not preserved: %+v", rows)
 	}
 }
 

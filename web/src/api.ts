@@ -1,4 +1,10 @@
 import type {
+  Quarantine,
+  SpamFilter,
+  SpamSettings,
+  AppPassword,
+  TwoFactor,
+  TwoFactorSetup,
   ActionResult,
   Address,
   Alias,
@@ -43,9 +49,12 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** Signing in needs a two-factor code besides the password. */
+  twoFactorRequired: boolean;
+  constructor(status: number, message: string, twoFactorRequired = false) {
     super(message);
     this.status = status;
+    this.twoFactorRequired = twoFactorRequired;
   }
 }
 
@@ -92,9 +101,10 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     }
   }
   if (!res.ok) {
-    const msg = (data as { error?: string } | undefined)?.error || `${res.status} ${res.statusText}`;
+    const fail = data as { error?: string; two_factor_required?: boolean } | undefined;
+    const msg = fail?.error || `${res.status} ${res.statusText}`;
     if (res.status === 401 && path !== "/api/login" && unauthorizedHandler) unauthorizedHandler();
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, fail?.two_factor_required);
   }
   return data as T;
 }
@@ -113,7 +123,7 @@ export interface ActionBody {
 
 export const api = {
   session: () => get<SessionInfo>("/api/session"),
-  login: (email: string, password: string) => post<SessionInfo>("/api/login", { email, password }),
+  login: (email: string, password: string, code = "") => post<SessionInfo>("/api/login", { email, password, code }),
   setup: (body: { token: string; email: string; password: string; display_name: string }) =>
     post<SessionInfo>("/api/setup", body),
   logout: () => post<unknown>("/api/logout"),
@@ -160,6 +170,16 @@ export const api = {
   saveSettings: (s: Settings) => put<Settings>("/api/settings", s),
   updateAccount: (displayName: string) => patch<User>("/api/account", { display_name: displayName }),
   changePassword: (current: string, next: string) => post<unknown>("/api/account/password", { current, new: next }),
+  twoFactor: () => get<TwoFactor>("/api/account/2fa"),
+  setupTwoFactor: (password: string) => post<TwoFactorSetup>("/api/account/2fa/setup", { password }),
+  enableTwoFactor: (code: string) => post<{ recovery_codes: string[] }>("/api/account/2fa/enable", { code }),
+  disableTwoFactor: (password: string, code: string) => post<unknown>("/api/account/2fa/disable", { password, code }),
+  newRecoveryCodes: (password: string, code: string) =>
+    post<{ recovery_codes: string[] }>("/api/account/2fa/recovery-codes", { password, code }),
+  appPasswords: () => get<AppPassword[]>("/api/account/app-passwords"),
+  createAppPassword: (name: string, password: string) =>
+    post<{ app_password: AppPassword; secret: string }>("/api/account/app-passwords", { name, password }),
+  revokeAppPassword: (id: number) => del<unknown>(`/api/account/app-passwords/${id}`),
   sessions: () => get<WebSession[]>("/api/account/sessions"),
   revokeSession: (id: string) => del<unknown>(`/api/account/sessions/${encodeURIComponent(id)}`),
   revokeOtherSessions: () => del<{ ended: number }>("/api/account/sessions"),
@@ -168,6 +188,10 @@ export const api = {
   filters: () => get<Filter[]>("/api/filters"),
   saveFilter: (f: Filter) => (f.id ? put<Filter>(`/api/filters/${f.id}`, f) : post<Filter>("/api/filters", f)),
   deleteFilter: (id: number) => del<unknown>(`/api/filters/${id}`),
+
+  spamFilter: () => get<SpamFilter>("/api/spam"),
+  trainSpamFilter: () => post<SpamFilter>("/api/spam/train"),
+  resetSpamFilter: () => del<SpamFilter>("/api/spam"),
 
   senders: () => get<SenderPref[]>("/api/senders"),
   setSender: (address: string, kind: "trusted" | "blocked") => post<unknown>("/api/senders", { address, kind }),
@@ -223,12 +247,18 @@ export const api = {
     ) => patch<User>(`/api/admin/users/${id}`, body),
     deleteUser: (id: number) => del<unknown>(`/api/admin/users/${id}`),
     signOutUser: (id: number) => post<{ ended: number }>(`/api/admin/users/${id}/signout`),
+    resetTwoFactor: (id: number) => del<unknown>(`/api/admin/users/${id}/2fa`),
     aliases: () => get<Alias[]>("/api/admin/aliases"),
     createAlias: (address: string, userId: number) => post<Alias>("/api/admin/aliases", { address, user_id: userId }),
     deleteAlias: (id: number) => del<unknown>(`/api/admin/aliases/${id}`),
     queue: () => get<QueueEntry[]>("/api/admin/queue"),
     retryQueue: (id: number) => post<unknown>(`/api/admin/queue/${id}/retry`),
     deleteQueue: (id: number) => del<unknown>(`/api/admin/queue/${id}`),
+    spam: () => get<SpamSettings>("/api/admin/spam"),
+    setSpam: (body: SpamSettings) => put<SpamSettings>("/api/admin/spam", body),
+    quarantine: () => get<Quarantine>("/api/admin/quarantine"),
+    releaseQuarantined: (id: number) => post<unknown>(`/api/admin/quarantine/${id}/release`),
+    deleteQuarantined: (id: number) => del<unknown>(`/api/admin/quarantine/${id}`),
     audit: (q: string, before?: number) =>
       get<AuditPage>(`/api/admin/audit?${new URLSearchParams({ q, ...(before ? { before: String(before) } : {}) })}`),
   },

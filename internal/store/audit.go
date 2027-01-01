@@ -12,6 +12,7 @@ const (
 	SourceWeb  = "web"
 	SourceIMAP = "imap"
 	SourceSMTP = "smtp"
+	SourceDAV  = "dav"
 	SourceCLI  = "cli"
 	// SourceSystem marks actions the server takes by itself, such as
 	// creating the administrator named in its configuration.

@@ -15,6 +15,7 @@ export interface User {
   quota_bytes: number;
   created_at: string;
   used_bytes: number;
+  two_factor: boolean;
 }
 
 export interface Vacation {
@@ -84,6 +85,26 @@ export interface WebSession {
   user_agent: string;
   /** The session making the request. */
   current: boolean;
+}
+
+export interface TwoFactor {
+  enabled: boolean;
+  /** How many unused recovery codes are left. */
+  recovery_codes: number;
+}
+
+export interface TwoFactorSetup {
+  secret: string;
+  uri: string;
+  /** The QR code of the URI, as a data URL. */
+  qr: string;
+}
+
+export interface AppPassword {
+  id: number;
+  name: string;
+  created_at: string;
+  last_used_at: string | null;
 }
 
 export type SpecialUse = "inbox" | "drafts" | "sent" | "archive" | "junk" | "trash";
@@ -296,6 +317,36 @@ export interface QueueRcpt {
   last_error: string;
 }
 
+export interface SpamFilter {
+  spam: number;
+  ham: number;
+  required: number;
+  ready: boolean;
+  enabled: boolean;
+}
+
+export interface SpamSettings {
+  enabled: boolean;
+  threshold: number;
+}
+
+export interface Quarantined {
+  id: number;
+  created_at: string;
+  virus: string;
+  remote: string;
+  mail_from: string;
+  from: string;
+  recipients: string[];
+  subject: string;
+  size: number;
+}
+
+export interface Quarantine {
+  scanner: boolean;
+  messages: Quarantined[];
+}
+
 export interface QueueEntry {
   id: number;
   user_id: number;
@@ -397,7 +448,7 @@ export interface AuditEntry {
   action: string;
   target: string;
   remote: string;
-  source: "web" | "imap" | "smtp" | "cli" | "system";
+  source: "web" | "imap" | "smtp" | "dav" | "cli" | "system";
   detail: string;
 }
 

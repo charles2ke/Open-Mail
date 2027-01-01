@@ -97,19 +97,34 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	u, err := a.auth.Login(r.Context(), store.SourceWeb, a.clientAddr(r), req.Email, req.Password)
+	u, recovery, token, csrf, err := a.auth.LoginWebSession(r.Context(), a.clientAddr(r), req.Email, req.Password,
+		req.Code, r.UserAgent(), a.sessions)
+	if errors.Is(err, auth.ErrTwoFactorRequired) || errors.Is(err, auth.ErrWrongCode) {
+		return writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "two_factor_required": true})
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidCredentials) {
 			a.log.Info("web login failed", "remote", a.clientAddr(r), "user", req.Email)
 		}
 		return err
 	}
-	a.audit(r, u.Email, "login", "", "")
-	return a.startSession(w, r, u)
+	detail := ""
+	if recovery {
+		detail = "with a recovery code"
+	}
+	a.audit(r, u.Email, "login", "", detail)
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+		Secure: a.secureCookies(r), SameSite: http.SameSiteLaxMode, MaxAge: int(a.sessions.Lifetime.Seconds())})
+	info, err := a.sessionInfo(r.Context(), u, csrf)
+	if err != nil {
+		return err
+	}
+	return ok(w, info)
 }
 
 func (a *API) logout(w http.ResponseWriter, r *http.Request, c *reqCtx) error {

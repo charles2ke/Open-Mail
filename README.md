@@ -62,6 +62,7 @@ changes are lost when you reload.
   once you answer.
 - Sharing with other people on the server. Each person can see only when
   you are busy, see all event details, or make changes.
+- Two-way sync of calendars and contacts over CalDAV and CardDAV.
 - A secret address that other calendar apps can subscribe to, and import
   and export of `.ics` files.
 - Holiday calendars for Australia, Canada, France, Germany, Ireland, Kenya,
@@ -85,6 +86,11 @@ changes are lost when you reload.
 - Inbound SMTP (MX) with SPF, DKIM and DMARC verification. The results are
   recorded in an `Authentication-Results` header. Mail is rejected or moved
   to Junk according to the sender's DMARC policy.
+- Spam scoring with rules, optional DNS blocklists and a filter that each
+  user trains, and optional virus scanning with ClamAV (see
+  [Spam and viruses](#spam-and-viruses)).
+- An import tool for mailboxes on other IMAP servers (see
+  [Moving from another server](#moving-from-another-server)).
 - Authenticated submission on ports 587 (STARTTLS) and 465 (TLS).
 - An outbound queue:
   - DKIM signing;
@@ -102,6 +108,8 @@ changes are lost when you reload.
 
 **Security and operations**
 
+- Two-factor authentication with an authenticator app and recovery codes,
+  and app passwords for mail, calendar and contacts apps.
 - An audit log of sign-ins, failed sign-ins and administrative changes.
 - A list of signed-in browsers, so you can sign out the ones you don't
   recognize. Administrators can sign a user out of every browser.
@@ -300,13 +308,24 @@ TitoMail publishes these settings for apps that support automatic setup
 | Outgoing | `mail.example.com` | 465  | SSL/TLS (SMTP)     |
 |          |                    | 587  | STARTTLS (SMTP)    |
 
-The username is your full email address, and the password is your TitoMail
-password.
+The username is your full email address. The password is an app password,
+or your TitoMail password if two-factor authentication is off. App
+passwords can be revoked one by one, and don't work in the web interface.
 
 ## Calendar apps
 
-TitoMail has no CalDAV server, but other calendar apps can show a TitoMail
-calendar:
+Calendars and contacts sync both ways with apps that support CalDAV and
+CardDAV. Sign in with your email address and an app password, and use the
+address `https://mail.example.com/dav/` if the app asks for one. HTTPS is
+required, unless `-allow-insecure-auth` is set.
+
+- Calendars are created and deleted in the web interface. Calendars that
+  show only when someone is busy, holiday calendars and tasks don't sync.
+- The server sends invitations, updates and answers, so apps don't need to.
+- A contact without an email address, or with the address of another
+  contact, is shown only in apps.
+
+Other calendar apps can also show a TitoMail calendar without syncing:
 
 - **Subscribe** (read-only): in the calendar's **Settings and sharing**,
   turn on the secret address, and add it in the other app (for example,
@@ -320,6 +339,61 @@ calendar:
 Invitations are standard iCalendar email messages (iMIP), the format other
 calendar apps use too. This hasn't been tried with other apps yet (see
 [Project status](#project-status)).
+
+## Moving from another server
+
+`titomail import` copies the folders of a mailbox on another IMAP server
+into a TitoMail account, without changing the other mailbox:
+
+```sh
+titomail import ada@example.org --host imap.gmail.com --username ada@gmail.com
+```
+
+It asks for the other account's password, or reads it from
+`TITOMAIL_IMPORT_PASSWORD` or standard input. It can run while the server
+is running.
+
+- Folders, dates, and the read, starred, answered and forwarded state are
+  kept. Gmail labels become labels.
+- If distinct source folders normalize to the same destination folder, or
+  Gmail labels normalize to the same destination label, the import stops
+  before creating folders or importing messages rather than merging them.
+  The deduplicated All Mail view and Gmail labels may share the archive.
+- Running it again continues where it stopped and adds only new messages.
+  Later changes to imported messages, such as reading them, aren't copied.
+- Import checkpoints now distinguish server ports and preserve the username's
+  case. Checkpoints created by older versions may not match, so upgrading
+  during or after an import can cause previously imported messages to be
+  imported again.
+- `--oauth` signs in with an OAuth 2.0 access token, which you have to get
+  yourself, for providers that don't accept passwords.
+- `--tls` is `tls` (the default), `starttls` or `none` (unencrypted).
+- Messages that are infected or larger than `-max-message-bytes` are
+  skipped and listed. Set the same `TITOMAIL_*` variables as for the server.
+
+## Spam and viruses
+
+Incoming messages get points from content rules, from DNS blocklists (3
+each, none by default) and from each user's own filter. At 5 points a
+message goes to Spam. Administrators can change that number or turn scoring
+off under **Administration → Spam & viruses**.
+
+The user's filter learns when messages are reported, or moved into or out
+of Spam. It becomes active after 10 spam and 10 good messages. **Learn from
+my mail** under **Settings → Filters** teaches it from existing mail. Only
+hashes of words are stored. Trusted senders, contacts and `Never Spam`
+filters bypass the score.
+
+To scan mail for viruses, run ClamAV's `clamd` and set `-clamd-addr`:
+
+- Infected incoming mail is kept in a quarantine for 30 days, where
+  administrators can deliver or delete it. Senders and recipients aren't
+  told. Infected mail from your users is refused.
+- When clamd can't be reached, mail is refused temporarily, unless
+  `-virus-fail-open` is set.
+- Set `StreamMaxLength` in `clamd.conf` to at least `-max-message-bytes`, or
+  larger messages are never accepted.
+- The connection isn't encrypted. Use a socket or a private network.
 
 ## Configuration
 
@@ -355,6 +429,9 @@ take precedence, and invalid values stop the server at startup.
 | `-disable-outbound` | `TITOMAIL_DISABLE_OUTBOUND` | `false` | Keep remote mail queued |
 | `-queue-max-age` | `TITOMAIL_QUEUE_MAX_AGE` | `120h` | How long to retry before bouncing |
 | `-inbound-auth-checks` | `TITOMAIL_INBOUND_AUTH_CHECKS` | `true` | Verify SPF, DKIM and DMARC |
+| `-spam-blocklists` | `TITOMAIL_SPAM_BLOCKLISTS` | | DNS blocklists that add spam points, separated by commas |
+| `-clamd-addr` | `TITOMAIL_CLAMD_ADDR` | | ClamAV daemon that scans mail: `unix:/path` or `host:port` |
+| `-virus-fail-open` | `TITOMAIL_VIRUS_FAIL_OPEN` | `false` | Accept mail without a scan when clamd can't be reached |
 | `-spam-ai-endpoint` | `TITOMAIL_SPAM_AI_ENDPOINT` | | Opt in to an OpenAI-compatible AI spam classifier |
 | `-spam-ai-model` | `TITOMAIL_SPAM_AI_MODEL` | | Model name required when an AI endpoint is configured |
 | `-spam-ai-api-key` | `TITOMAIL_SPAM_AI_API_KEY` | | API key (prefer the file option below) |
@@ -432,7 +509,9 @@ titomail domain list
 titomail dns example.org
 titomail user add ada@example.org --admin --name "Ada"   # password from TITOMAIL_PASSWORD, stdin or a prompt
 titomail user passwd ada@example.org
+titomail user reset-2fa ada@example.org                  # turn off two-factor authentication
 titomail user list
+titomail import ada@example.org --host imap.example.net  # see "Moving from another server"
 titomail backup /backups/titomail.db                     # see "Backups"
 titomail healthcheck                                     # see "Monitoring"
 titomail version
@@ -463,6 +542,16 @@ address:
 You can search the log, for example for an address or `failed`. Entries
 are deleted after `-audit-retention` (a year by default).
 
+### Two-factor authentication
+
+Users turn it on under **Settings → Account** with an authenticator app,
+and get 10 recovery codes that each work once. Mail, calendar and contacts
+apps then need an app password. If someone loses the device and the codes,
+an administrator can turn it off for them.
+
+Changing or resetting a password, or disabling the account, revokes its app
+passwords. A password reset doesn't turn off two-factor authentication.
+
 ### Signed-in sessions
 
 **Settings → Account** lists the browsers where you're signed in to
@@ -481,7 +570,7 @@ mail. This happens immediately for changes in the web interface and within
 `titomail backup <file>` writes a consistent copy of the database while
 the server is running. The file must not exist yet, and it is created
 readable only by its owner. Keep backups private: the database holds
-password hashes and the domains' DKIM private keys. With Docker Compose,
+password hashes, two-factor secrets and the domains' DKIM private keys. With Docker Compose,
 write the copy to the data volume and then copy it out:
 
 ```sh
@@ -515,10 +604,12 @@ they are obtained again.
 ## Security
 
 - Passwords are stored as bcrypt hashes. Sign-in attempts are throttled by
-  client network and by account, for the web interface, IMAP and SMTP
-  alike.
-- Web and administrator sign-in currently support passwords only; there
-  is no second-factor authentication.
+  client network and by account, for the web interface, IMAP, SMTP and DAV
+  alike. DAV requests wait for concurrent checks to finish when limiter slots
+  are full, rather than treating those pending checks as failed logins.
+- Two-factor codes work once, and wrong codes are limited to 10 an hour for
+  an account. Recovery codes and app passwords are stored only as hashes.
+  The authenticator secret is stored readable in the database.
 - Web sessions use `HttpOnly`, `SameSite` cookies and CSRF tokens. Only a
   hash of each session token is stored.
 - HTML email is sanitized and shown in a sandboxed frame. Attachments are
@@ -617,6 +708,10 @@ tested:
 - Playwright end-to-end tests of the web interface in Chrome, on desktop
   and phone sizes. They include meetings between users of the same server:
   invitations, answers, sharing and out of office.
+- CalDAV with the python-caldav library, and CardDAV with the project's own
+  tests.
+- Virus scanning with a real ClamAV daemon, but only with a test signature.
+- Importing from another TitoMail server.
 - The Docker image with the restrictions from `docker-compose.yml`:
   building, starting, the health check, backups, and basic SMTP, IMAP and
   HTTP responses.
@@ -624,6 +719,9 @@ tested:
 Not tested yet:
 
 - Exchanging mail with real providers such as Gmail and Outlook.com.
+- Importing from Gmail, Outlook.com or other mail servers.
+- Syncing with calendar and contacts apps on phones and computers.
+- Real DNS blocklists, and how well spam scoring works on real mail.
 - Obtaining certificates from Let's Encrypt.
 - Using real mail apps such as Thunderbird, Apple Mail and Outlook.
 - Exchanging invitations with other calendar apps, such as Google
@@ -642,12 +740,14 @@ Reports and fixes are welcome.
 
 ## Limitations
 
-- Without an explicitly configured AI endpoint, junk detection relies on
-  SPF, DKIM, DMARC results, sender preferences and your filters. There is
-  no reputation scoring or virus scanning.
-- There is no POP3, JMAP, CalDAV/CardDAV, Exchange ActiveSync, two-factor
-  authentication or single sign-on. Other calendar apps can only subscribe
-  to a calendar (read-only) or import it.
+- There is no POP3, JMAP, Exchange ActiveSync or single sign-on, and there
+  are no passkeys or security keys (WebAuthn).
+- The spam rules are simple, and the server keeps no sender reputation of
+  its own. Virus scanning needs a separate ClamAV daemon.
+- Mailboxes are imported from the command line only, without contacts and
+  calendars.
+- There is no snooze or follow-up reminder, no shared mailbox, and no
+  support for MTA-STS, DANE, TLS-RPT or DMARC aggregate reports.
 - Calendar:
   - calendars can only be shared with users of the same server, and they
     aren't told by email;

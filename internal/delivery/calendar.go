@@ -41,14 +41,14 @@ func ToICal(e *store.CalendarEvent) *ical.Event {
 		}
 	}
 	if e.Organizer != "" {
-		ev.Organizer = &ical.Attendee{Email: e.Organizer, Name: e.OrganizerName}
+		ev.Organizer = &ical.Attendee{Email: e.Organizer, Name: e.OrganizerName, ScheduleAgent: e.OrganizerScheduleAgent}
 		for _, g := range e.Guests {
 			role := "REQ-PARTICIPANT"
 			if g.Optional {
 				role = "OPT-PARTICIPANT"
 			}
 			ev.Attendees = append(ev.Attendees, ical.Attendee{Email: g.Email, Name: g.Name, PartStat: strings.ToUpper(g.Status),
-				Role: role, RSVP: !strings.EqualFold(g.Email, e.Organizer)})
+				Role: role, ScheduleAgent: g.ScheduleAgent, RSVP: !strings.EqualFold(g.Email, e.Organizer)})
 		}
 	}
 	return ev
@@ -86,6 +86,7 @@ func FromICal(ev *ical.Event) *store.CalendarEvent {
 	}
 	if ev.Organizer != nil {
 		e.Organizer, e.OrganizerName = email.NormalizeAddress(ev.Organizer.Email), ev.Organizer.Name
+		e.OrganizerScheduleAgent = ev.Organizer.ScheduleAgent
 	}
 	for _, a := range ev.Attendees {
 		addr := email.NormalizeAddress(a.Email)
@@ -97,7 +98,7 @@ func FromICal(ev *ical.Event) *store.CalendarEvent {
 			status = store.PartNeedsAction
 		}
 		e.Guests = append(e.Guests, store.EventGuest{Email: addr, Name: a.Name, Status: status,
-			Optional: a.Role == "OPT-PARTICIPANT" || a.Role == "NON-PARTICIPANT"})
+			Optional: a.Role == "OPT-PARTICIPANT" || a.Role == "NON-PARTICIPANT", ScheduleAgent: a.ScheduleAgent})
 	}
 	return e
 }
@@ -175,6 +176,14 @@ func (d *Deliverer) sendIMIP(ctx context.Context, u *store.User, from email.Addr
 	now := d.now()
 	for _, ev := range m.events {
 		ev.Stamp = now
+		// RFC 6638 requires servers to omit SCHEDULE-AGENT from scheduling
+		// messages; it controls delivery on a scheduling object resource.
+		if ev.Organizer != nil {
+			ev.Organizer.ScheduleAgent = ""
+		}
+		for i := range ev.Attendees {
+			ev.Attendees[i].ScheduleAgent = ""
+		}
 	}
 	cal := &ical.Calendar{Method: m.method, Events: m.events}
 	text, body := inviteBody(m.intro, m.events[0], m.method, m.comment)
@@ -187,6 +196,9 @@ func (d *Deliverer) sendIMIP(ctx context.Context, u *store.User, from email.Addr
 	}
 	raw, err := out.Build(false)
 	if err != nil {
+		return err
+	}
+	if err := d.scanOutgoing(ctx, u.Email, raw); err != nil {
 		return err
 	}
 	_, err = d.st.Enqueue(ctx, &store.QueueEntry{UserID: u.ID, MailFrom: email.NormalizeAddress(from.Address),
@@ -210,9 +222,24 @@ func guestsOf(rows []*store.CalendarEvent) []store.EventGuest {
 	var out []store.EventGuest
 	for _, r := range rows {
 		for _, g := range r.Guests {
+			if g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER") {
+				continue
+			}
 			if !seen[g.Email] && !strings.EqualFold(g.Email, r.Organizer) {
 				seen[g.Email] = true
 				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
+func guestAddresses(rows []*store.CalendarEvent) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range rows {
+		for _, g := range r.Guests {
+			if !strings.EqualFold(g.Email, r.Organizer) {
+				out[g.Email] = true
 			}
 		}
 	}
@@ -225,6 +252,33 @@ func rowsWith(rows []*store.CalendarEvent, addr string) []*store.CalendarEvent {
 	for _, r := range rows {
 		if r.Guest(addr) != nil {
 			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func invitationCopies(rows []*store.CalendarEvent, addr string) []*ical.Event {
+	var out []*ical.Event
+	var master *ical.Event
+	for _, r := range rows {
+		g := r.Guest(addr)
+		if g == nil || (g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER")) {
+			continue
+		}
+		ev := ToICal(r)
+		if r.RecurrenceID.IsZero() {
+			master = ev
+		}
+		out = append(out, ev)
+	}
+	if master != nil && master.RRule != "" {
+		for _, r := range rows {
+			g := r.Guest(addr)
+			if !r.RecurrenceID.IsZero() && g != nil && g.ScheduleAgent != "" &&
+				!strings.EqualFold(g.ScheduleAgent, "SERVER") &&
+				!slices.ContainsFunc(master.ExDates, r.RecurrenceID.Equal) {
+				master.ExDates = append(master.ExDates, r.RecurrenceID.In(master.Start.Location()))
+			}
 		}
 	}
 	return out
@@ -268,19 +322,21 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 			return nil
 		}
 		master := after[0]
-		rows := []*store.CalendarEvent{master}
-		ev := ToICal(master)
-		ev.RRule, ev.ExDates, ev.Status = "", nil, "CANCELLED"
-		ev.RecurrenceID = cancelled.In(ev.Start.Location())
-		ev.Start, ev.End = ev.RecurrenceID, ev.RecurrenceID.Add(master.End.Sub(master.Start))
+		instance := master
 		for _, r := range before {
 			if r.RecurrenceID.Equal(cancelled) {
-				rows = append(rows, r)
-				loc := ev.Start.Location()
-				ev.Start, ev.End, ev.Summary = r.Start.In(loc), r.End.In(loc), r.Title
+				instance = r
+				break
 			}
 		}
-		for _, g := range guestsOf(rows) {
+		ev := ToICal(instance)
+		ev.RRule, ev.ExDates, ev.Status = "", nil, "CANCELLED"
+		ev.RecurrenceID = cancelled.In(ev.Start.Location())
+		ev.Sequence = max(ev.Sequence, master.Sequence)
+		if instance == master {
+			ev.Start, ev.End = ev.RecurrenceID, ev.RecurrenceID.Add(master.End.Sub(master.Start))
+		}
+		for _, g := range guestsOf([]*store.CalendarEvent{instance}) {
 			msgs = append(msgs, imipMessage{to: g, method: MethodCancel, events: []*ical.Event{ev},
 				subject: "Canceled event: " + subjectOf(ev), intro: "This event has been canceled."})
 		}
@@ -291,25 +347,18 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 				subject: "Canceled event: " + subjectOf(evs[0]), intro: "This event has been canceled."})
 		}
 	default:
-		invited := map[string]bool{}
-		for _, g := range guestsOf(before) {
-			invited[g.Email] = true
-		}
+		invited, present := guestAddresses(before), guestAddresses(after)
 		for _, g := range guestsOf(after) {
-			var evs []*ical.Event
-			for _, r := range rowsWith(after, g.Email) {
-				evs = append(evs, ToICal(r))
-			}
+			evs := invitationCopies(after, g.Email)
 			m := imipMessage{to: g, method: MethodRequest, events: evs,
 				subject: "Invitation: " + subjectOf(evs[0]), intro: orgName + " has invited you to this event."}
 			if invited[g.Email] {
 				m.subject, m.intro = "Updated invitation: "+subjectOf(evs[0]), "This event has been changed."
 			}
 			msgs = append(msgs, m)
-			delete(invited, g.Email)
 		}
 		for _, g := range guestsOf(before) {
-			if !invited[g.Email] {
+			if present[g.Email] {
 				continue
 			}
 			evs := cancelledCopies(rowsWith(before, g.Email), after[0].Sequence)
@@ -339,6 +388,9 @@ var replyVerbs = map[string][2]string{
 func (d *Deliverer) SendReply(ctx context.Context, u *store.User, row *store.CalendarEvent, status, comment string, auto bool) error {
 	verb, ok := replyVerbs[status]
 	if !ok || !row.Invitation() || row.Organizer == "" {
+		return nil
+	}
+	if agent := row.OrganizerScheduleAgent; agent != "" && !strings.EqualFold(agent, "SERVER") {
 		return nil
 	}
 	from := d.senderFor(ctx, u, row.InvitedAs)
@@ -527,6 +579,22 @@ func (d *Deliverer) ApplyRequest(ctx context.Context, u *store.User, from string
 	for _, ev := range evs {
 		row := FromICal(ev)
 		row.InvitedAs = invitedAs
+		row.OrganizerScheduleAgent = ""
+		for i := range row.Guests {
+			row.Guests[i].ScheduleAgent = ""
+		}
+		policy := old[ridKey(row.RecurrenceID)]
+		if policy == nil && !row.RecurrenceID.IsZero() {
+			policy = old[0]
+		}
+		if policy != nil {
+			row.OrganizerScheduleAgent = policy.OrganizerScheduleAgent
+			for i := range row.Guests {
+				if g := policy.Guest(row.Guests[i].Email); g != nil {
+					row.Guests[i].ScheduleAgent = g.ScheduleAgent
+				}
+			}
+		}
 		if row.Guest(invitedAs) == nil {
 			if !forwarded {
 				skipped = append(skipped, row)

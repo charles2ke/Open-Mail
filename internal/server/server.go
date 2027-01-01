@@ -32,6 +32,7 @@ import (
 	"github.com/charles2ke/TitoMail/internal/imapd"
 	"github.com/charles2ke/TitoMail/internal/smtpd"
 	"github.com/charles2ke/TitoMail/internal/store"
+	"github.com/charles2ke/TitoMail/internal/virus"
 )
 
 // DatabaseFile is the name of the SQLite database inside the data directory.
@@ -120,10 +121,18 @@ func Run(ctx context.Context, opts Options) error {
 		AllowPrivateMX:  cfg.OutboundAllowPrivate,
 		Resolver:        opts.Resolver,
 		Dial:            opts.Dial,
+		Blocklists:      cfg.SpamBlocklistZones(),
 		Logger:          log.With("service", "delivery"),
 	}
 	if cfg.SpamAIEndpoint != "" {
 		dopts.SpamClassifier = delivery.NewOpenAISpamClassifier(cfg.SpamAIEndpoint, cfg.SpamAIModel, cfg.SpamAIAPIKey)
+	}
+	if cfg.ClamdAddr != "" {
+		scanner, err := virus.NewClamd(cfg.ClamdAddr)
+		if err != nil {
+			return fmt.Errorf("clamd-addr: %w", err)
+		}
+		dopts.VirusScanner, dopts.VirusFailOpen = scanner, cfg.VirusFailOpen
 	}
 	if cfg.RelayHost != "" {
 		dopts.Relay = &delivery.Relay{Host: cfg.RelayHost, Port: cfg.RelayPort, Username: cfg.RelayUsername,
@@ -224,6 +233,7 @@ func Run(ctx context.Context, opts Options) error {
 		SessionIdleTimeout: cfg.SessionIdleTimeout,
 		MaxUploadBytes:     cfg.MaxUploadBytes,
 		MaxMessageBytes:    cfg.MaxMessageBytes,
+		AllowInsecureAuth:  cfg.AllowInsecureAuth,
 		SetupToken:         setupToken,
 		TLS:                mailTLS != nil,
 		IMAPPort:           ports["imap"],
@@ -242,6 +252,7 @@ func Run(ctx context.Context, opts Options) error {
 	bg, stopBG := context.WithCancel(context.WithoutCancel(ctx))
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() { d.Run(bg) })
+	bgWG.Go(func() { d.TrainSpam(bg) })
 	bgWG.Go(func() { maintain(bg, st, log, cfg.AuditRetention) })
 
 	errc := make(chan error, len(services))

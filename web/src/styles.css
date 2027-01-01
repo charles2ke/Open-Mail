@@ -5462,3 +5462,30 @@ h3.cal-settings-name {
   gap: 6px;
   align-items: center;
 }
+
+/* --- Two-factor authentication --- */
+
+.totp-qr {
+  align-self: center;
+  width: 200px;
+  height: 200px;
+  image-rendering: pixelated;
+}
+
+.totp-secret,
+.app-password {
+  overflow-wrap: anywhere;
+}
+
+.app-password {
+  font-size: 1.1rem;
+}
+
+.recovery-codes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

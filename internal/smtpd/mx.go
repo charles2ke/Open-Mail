@@ -11,6 +11,7 @@ import (
 
 	"github.com/charles2ke/TitoMail/internal/delivery"
 	"github.com/charles2ke/TitoMail/internal/email"
+	spamscore "github.com/charles2ke/TitoMail/internal/spam"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
 
@@ -111,7 +112,18 @@ func (m *mxSession) Data(r io.Reader) error {
 		}
 		prepend = append(prepend, v.header(s.opts.Hostname))
 	}
-	if !spam {
+	gateway := ip
+	if !s.opts.AuthChecks {
+		gateway = nil
+	}
+	if parts := s.d.SpamRules(ctx, gateway, p); parts != nil {
+		prepend = append(prepend, foldHeader(spamscore.HeaderName, parts...))
+	}
+	virus, err := s.d.ScanVirus(ctx, raw)
+	if err != nil {
+		return errTempFailure
+	}
+	if !spam && virus == "" {
 		for _, u := range m.users {
 			if s.d.ShouldClassifySpam(ctx, u, p) {
 				if s.d.ClassifySpam(ctx, p) {
@@ -146,14 +158,35 @@ func (m *mxSession) Data(r io.Reader) error {
 	prepend = append([]string{foldHeader("Received", clauses...)}, prepend...)
 
 	// Drop Authentication-Results that claim to come from this server
-	// (RFC 8601 section 5) so senders cannot forge them.
+	// (RFC 8601 section 5) so senders cannot forge them, and spam scores.
 	final := rewriteHeader(raw, prepend, func(f headerField) bool {
+		if strings.EqualFold(f.name, spamscore.HeaderName) {
+			return true
+		}
 		if !strings.EqualFold(f.name, "Authentication-Results") {
 			return false
 		}
 		servID, _, _ := strings.Cut(f.value(), ";")
 		return strings.EqualFold(strings.TrimSpace(servID), s.opts.Hostname)
 	})
+
+	if virus != "" {
+		q := &store.Quarantined{Virus: virus, Remote: ip.String(), MailFrom: m.from, From: p.PrimaryFrom().Address, Subject: p.Subject,
+			MessageID: p.MessageID, Spam: spam, SenderVerified: senderVerified, FromVerified: fromVerified, Data: final}
+		for _, u := range m.users {
+			q.Recipients = append(q.Recipients, u.Email)
+		}
+		err := s.st.AddQuarantined(ctx, q)
+		if errors.Is(err, store.ErrQuarantineFull) {
+			logger.Error("infected message rejected because the quarantine is full", "virus", virus)
+			return smtpErr(554, smtp.EnhancedCode{5, 7, 1}, "Message rejected: it contains malware")
+		} else if err != nil {
+			logger.Error("quarantining a message failed", "virus", virus, "err", err)
+			return errTempFailure
+		}
+		logger.Warn("message quarantined", "id", id, "quarantine_id", q.ID, "virus", virus)
+		return nil
+	}
 
 	var delivered int
 	var failed []string
