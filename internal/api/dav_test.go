@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charles2ke/TitoMail/internal/ical"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
 
@@ -139,6 +140,9 @@ func TestDAVSignInAndDiscovery(t *testing.T) {
 	c := e.dav(ann)
 
 	c.want(http.StatusForbidden, "PROPFIND", davRoot, "", "Depth", "0")
+	e.api.opts.SecureCookies = true
+	c.want(http.StatusForbidden, "PROPFIND", davRoot, "", "Depth", "0")
+	e.api.opts.SecureCookies = false
 	e.api.opts.AllowInsecureAuth = true
 
 	if code, _, h := c.do("GET", "/.well-known/caldav", ""); code != 301 || h.Get("Location") != davRoot {
@@ -252,6 +256,28 @@ END:VALARM`), "If-None-Match", "*")
 	}
 	contains(t, c.want(207, "REPORT", cal, query("20300109T000000Z", "20300110T000000Z"), "Depth", "1"), path, "SUMMARY:Daily")
 	lacks(t, c.want(207, "REPORT", cal, query("20300110T000000Z", "20300120T000000Z"), "Depth", "1"), path)
+	movedPath := cal + "moved.ics"
+	c.want(201, "PUT", movedPath, crlf(`BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:moved
+DTSTART:20300501T090000Z
+DTEND:20300501T100000Z
+RRULE:FREQ=DAILY;COUNT=2
+SUMMARY:Meeting
+END:VEVENT
+BEGIN:VEVENT
+UID:moved
+RECURRENCE-ID:20300502T090000Z
+DTSTART:20300510T090000Z
+DTEND:20300510T100000Z
+SUMMARY:Moved
+END:VEVENT
+END:VCALENDAR`), "If-None-Match", "*")
+	lacks(t, c.want(207, "REPORT", cal, query("20300502T000000Z", "20300503T000000Z"), "Depth", "1"), movedPath)
+	_, _, token = c.sync(cal, token)
+	c.want(204, "DELETE", movedPath, "")
+	_, _, token = c.sync(cal, token)
 	out := c.want(207, "REPORT", cal, `<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns="DAV:"><prop><C:calendar-data/></prop><href>`+
 		path+`</href><href>`+cal+`none.ics</href></C:calendar-multiget>`)
 	contains(t, out, "SUMMARY:Daily", cal+"none.ics</D:href><D:status>HTTP/1.1 404")
@@ -302,6 +328,8 @@ END:VALARM`), "If-None-Match", "*")
 	c.want(403, "PUT", cal+"bad.ics", "nonsense")
 	c.want(403, "PUT", cal+"rule.ics", vevent("rule", "DTSTART:20300107T090000Z\nRRULE:FREQ=SECONDLY"))
 	c.want(413, "PUT", cal+"big.ics", strings.Repeat("x", maxDAVEvent+1))
+	c.want(413, "PUT", cal+"extra.ics", vevent("extra", "DTSTART:20300107T090000Z\nX-LARGE:"+strings.Repeat("x", maxDAVExtra)))
+	c.want(404, "GET", cal+"extra.ics", "")
 	c.want(403, "MKCALENDAR", c.home+"calendars/new/", "")
 	c.want(403, "DELETE", cal, "")
 }
@@ -436,6 +464,199 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.test`))
 	contains(t, a.want(200, "POST", a.home+"calendars/outbox/", crlf("BEGIN:VCALENDAR\nBEGIN:VFREEBUSY\nATTENDEE:mailto:bob@example.test\nEND:VFREEBUSY\nEND:VCALENDAR\n")), "5.3;")
 }
 
+func TestDAVSchedulingAgentIsPerRole(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	ann := e.user("ann@example.test", false)
+	bob := e.user("bob@example.test", false)
+	carol := e.user("carol@example.test", false)
+	dave := e.user("dave@example.test", false)
+	eve := e.user("eve@example.test", false)
+	a := e.dav(ann)
+	calID, cal := a.calendar(ann)
+	path := cal + "mixed.ics"
+	body := func(summary, guests string) string {
+		return vevent("mixed", `
+DTSTART:20300107T090000Z
+DTEND:20300107T100000Z
+SUMMARY:`+summary+`
+ORGANIZER:mailto:ann@example.test
+`+guests)
+	}
+	allGuests := `ATTENDEE:mailto:bob@example.test
+ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:carol@example.test
+ATTENDEE;SCHEDULE-AGENT=NONE:mailto:dave@example.test
+ATTENDEE:mailto:eve@example.test`
+	recipients := func() (int, int, int, int) {
+		return len(inbox(t, e, bob)), len(inbox(t, e, carol)), len(inbox(t, e, dave)), len(inbox(t, e, eve))
+	}
+
+	a.want(201, "PUT", path, body("First", allGuests))
+	e.d.ProcessQueue(context.Background())
+	if b, c, d, v := recipients(); b != 1 || c != 0 || d != 0 || v != 1 {
+		t.Fatalf("initial invitations: bob=%d carol=%d dave=%d eve=%d", b, c, d, v)
+	}
+
+	contains(t, a.want(200, "GET", path, ""), "SCHEDULE-AGENT=CLIENT", "SCHEDULE-AGENT=NONE")
+	rows, err := e.st.EventSeries(context.Background(), calID, "mixed")
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("stored event: %v", err)
+	}
+	web := e.login(ann.Email)
+	web.must("PUT", eventPath(rows[0].ID, instanceQuery("all", rows[0].Start)), map[string]any{
+		"calendar_id": calID, "title": "Updated", "start": rows[0].Start, "end": rows[0].End, "time_zone": rows[0].TimeZone,
+		"guests": []map[string]string{{"email": bob.Email}, {"email": carol.Email}, {"email": dave.Email}, {"email": eve.Email}},
+	}, nil)
+	e.d.ProcessQueue(context.Background())
+	if b, c, d, v := recipients(); b != 2 || c != 0 || d != 0 || v != 2 {
+		t.Fatalf("web-updated invitations: bob=%d carol=%d dave=%d eve=%d", b, c, d, v)
+	}
+	rows, err = e.st.EventSeries(context.Background(), calID, "mixed")
+	if err != nil || len(rows) == 0 || rows[0].Guest(carol.Email) == nil || rows[0].Guest(dave.Email) == nil ||
+		rows[0].Guest(carol.Email).ScheduleAgent != "CLIENT" || rows[0].Guest(dave.Email).ScheduleAgent != "NONE" {
+		t.Fatalf("web edit lost attendee agents: rows=%+v err=%v", rows, err)
+	}
+	contains(t, a.want(200, "GET", path, ""), "SCHEDULE-AGENT=CLIENT", "SCHEDULE-AGENT=NONE")
+
+	serverGuests := `ATTENDEE:mailto:bob@example.test
+ATTENDEE:mailto:carol@example.test
+ATTENDEE:mailto:dave@example.test
+ATTENDEE:mailto:eve@example.test`
+	a.want(204, "PUT", path, body("DAV defaults", serverGuests))
+	e.d.ProcessQueue(context.Background())
+	if b, c, d, v := recipients(); b != 3 || c != 1 || d != 1 || v != 3 {
+		t.Fatalf("DAV default agent recipients: bob=%d carol=%d dave=%d eve=%d", b, c, d, v)
+	}
+	rows, err = e.st.EventSeries(context.Background(), calID, "mixed")
+	if err != nil || len(rows) == 0 || rows[0].Guest(carol.Email) == nil || rows[0].Guest(dave.Email) == nil ||
+		rows[0].Guest(carol.Email).ScheduleAgent != "SERVER" || rows[0].Guest(dave.Email).ScheduleAgent != "SERVER" {
+		t.Fatalf("DAV PUT without an agent did not reset to SERVER: rows=%+v err=%v", rows, err)
+	}
+
+	a.want(204, "PUT", path, body("Client agents", allGuests))
+	rows, err = e.st.EventSeries(context.Background(), calID, "mixed")
+	if err != nil || len(rows) == 0 || rows[0].Guest(carol.Email) == nil || rows[0].Guest(dave.Email) == nil ||
+		rows[0].Guest(carol.Email).ScheduleAgent != "CLIENT" || rows[0].Guest(dave.Email).ScheduleAgent != "NONE" {
+		t.Fatalf("DAV update lost attendee agents: rows=%+v err=%v", rows, err)
+	}
+	e.d.ProcessQueue(context.Background())
+	if b, c, d, v := recipients(); b != 4 || c != 1 || d != 1 || v != 4 {
+		t.Fatalf("per-agent update recipients: bob=%d carol=%d dave=%d eve=%d", b, c, d, v)
+	}
+	web.must("DELETE", eventPath(rows[0].ID, ""), nil, nil)
+	e.d.ProcessQueue(context.Background())
+	if b, c, d, v := recipients(); b != 5 || c != 1 || d != 1 || v != 5 {
+		t.Errorf("post-delete cancellations: bob=%d carol=%d dave=%d eve=%d", b, c, d, v)
+	}
+}
+
+func TestDAVDeleteInvitationRespectsScheduleAgent(t *testing.T) {
+	for _, agent := range []string{"CLIENT", "NONE", "SERVER"} {
+		t.Run(agent, func(t *testing.T) {
+			e := newEnv(t, Options{AllowInsecureAuth: true})
+			ann, bob := e.user("ann@example.test", false), e.user("bob@example.test", false)
+			a, b := e.dav(ann), e.dav(bob)
+			_, annCal := a.calendar(ann)
+			bobCalID, bobCal := b.calendar(bob)
+			uid := "delete-" + strings.ToLower(agent)
+
+			a.want(201, "PUT", annCal+uid+".ics", vevent(uid, `
+DTSTART:20300107T090000Z
+DTEND:20300107T100000Z
+ORGANIZER:mailto:ann@example.test
+ATTENDEE:mailto:bob@example.test`))
+			e.d.ProcessQueue(context.Background())
+			rows, err := e.st.EventSeries(context.Background(), bobCalID, uid)
+			if err != nil || len(rows) == 0 || rows[0].Guest(bob.Email) == nil {
+				t.Fatalf("invitation: rows=%+v err=%v", rows, err)
+			}
+			rows[0].Guest(bob.Email).ScheduleAgent = agent
+			if err := e.st.UpdateCalendarEvent(context.Background(), rows[0]); err != nil {
+				t.Fatal(err)
+			}
+			changed, _, _ := b.sync(bobCal, "")
+			if len(changed) != 1 {
+				t.Fatalf("changed invitations: %v", changed)
+			}
+			b.want(204, "DELETE", changed[0], "")
+
+			queue, err := e.st.ListQueue(context.Background(), bob.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if agent == "SERVER" && len(queue) == 0 {
+				t.Error("server-managed invitation deletion did not send a decline")
+			}
+			if agent != "SERVER" && len(queue) != 0 {
+				t.Errorf("%s-managed invitation deletion queued %d messages", agent, len(queue))
+			}
+		})
+	}
+}
+
+func TestDAVDeleteRecurringInvitationSchedulesRepliesPerRow(t *testing.T) {
+	for _, tc := range []struct {
+		name, masterAgent, overrideAgent, wantInstance string
+	}{
+		{"client master server override", "CLIENT", "SERVER", "20300108T090000Z"},
+		{"server master client override", "SERVER", "CLIENT", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Options{AllowInsecureAuth: true})
+			ann, bob := e.user("ann@example.test", false), e.user("bob@example.test", false)
+			a, b := e.dav(ann), e.dav(bob)
+			_, annCal := a.calendar(ann)
+			bobCalID, bobCal := b.calendar(bob)
+			uid := "recurring-delete"
+
+			a.want(201, "PUT", annCal+uid+".ics", vevent(uid, `
+DTSTART:20300107T090000Z
+DTEND:20300107T100000Z
+RRULE:FREQ=DAILY;COUNT=3
+ORGANIZER:mailto:ann@example.test
+ATTENDEE:mailto:bob@example.test`))
+			e.d.ProcessQueue(context.Background())
+			rows, err := e.st.EventSeries(context.Background(), bobCalID, uid)
+			if err != nil || len(rows) != 1 || rows[0].Guest(bob.Email) == nil {
+				t.Fatalf("master invitation: rows=%+v err=%v", rows, err)
+			}
+			master := rows[0]
+			master.Guest(bob.Email).ScheduleAgent = tc.masterAgent
+			if err := e.st.UpdateCalendarEvent(context.Background(), master); err != nil {
+				t.Fatal(err)
+			}
+			override := cloneEvent(master)
+			override.ID, override.RRule, override.ExDates = 0, "", nil
+			override.RecurrenceID = master.Start.AddDate(0, 0, 1)
+			override.Start, override.End = override.RecurrenceID, override.RecurrenceID.Add(master.End.Sub(master.Start))
+			override.Sequence = master.Sequence + 1
+			override.Guest(bob.Email).ScheduleAgent = tc.overrideAgent
+			if err := e.st.CreateCalendarEvent(context.Background(), override); err != nil {
+				t.Fatal(err)
+			}
+			changed, _, _ := b.sync(bobCal, "")
+			if len(changed) != 1 {
+				t.Fatalf("changed invitations: %v", changed)
+			}
+			b.want(204, "DELETE", changed[0], "")
+
+			queue, err := e.st.ListQueue(context.Background(), bob.ID)
+			if err != nil || len(queue) != 1 {
+				t.Fatalf("reply queue: %+v err=%v", queue, err)
+			}
+			entry, err := e.st.GetQueueEntry(context.Background(), queue[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantInstance != "" && !strings.Contains(string(entry.Data), "RECURRENCE-ID:"+tc.wantInstance) {
+				t.Errorf("server-managed override reply missing: %s", entry.Data)
+			}
+			if tc.wantInstance == "" && strings.Contains(string(entry.Data), "RECURRENCE-ID") {
+				t.Errorf("client-managed override was replied to: %s", entry.Data)
+			}
+		})
+	}
+}
+
 func TestDAVContactsSyncBothWays(t *testing.T) {
 	e := newEnv(t, Options{AllowInsecureAuth: true})
 	ann := e.user("ann@example.test", false)
@@ -447,6 +668,7 @@ func TestDAVContactsSyncBothWays(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		m := map[string]*store.Contact{}
 		for _, x := range out {
 			m[x.Email] = x
@@ -511,4 +733,93 @@ NOTE:Likes tea\, cake`), "If-None-Match", "*")
 
 	c.want(403, "PUT", book+"bad.vcf", crlf("BEGIN:VCARD\nEND:VCARD\n"))
 	c.want(409, "PUT", book+"dup.vcf", vcard("plumber", "FN:X"))
+}
+
+func TestDAVAddressBookEnumeration(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	c := e.dav(e.user("ann@example.test", false))
+	book := c.home + "contacts/book/"
+	for _, name := range []string{"a", "b", "c"} {
+		c.want(201, "PUT", book+name+".vcf", vcard(name, "FN:"+name+"\nNOTE:"+strings.Repeat("x", 4096)))
+	}
+	token := ""
+	var seen []string
+	for range 4 {
+		out := c.want(207, "REPORT", book, `<sync-collection xmlns="DAV:"><sync-token>`+token+
+			`</sync-token><limit><nresults>1</nresults></limit><prop><getetag/></prop></sync-collection>`)
+		lacks(t, out, "NOTE:", "BEGIN:VCARD")
+		for _, m := range reHref.FindAllStringSubmatch(out, -1) {
+			if m[1] != book {
+				seen = append(seen, m[1])
+			}
+		}
+		token = reToken.FindStringSubmatch(out)[1]
+		if !strings.Contains(out, "507") {
+			break
+		}
+	}
+	if strings.Join(seen, ",") != book+"a.vcf,"+book+"b.vcf,"+book+"c.vcf" {
+		t.Fatalf("sync pages: %v", seen)
+	}
+	c.want(204, "DELETE", book+"b.vcf", "")
+	_, gone, _ := c.sync(book, token)
+	if len(gone) != 1 || gone[0] != book+"b.vcf" {
+		t.Fatalf("deleted cards: %v", gone)
+	}
+	c.want(201, "PUT", book+"b.vcf", vcard("b", "FN:b"))
+	out := c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
+		<prop><getetag/></prop><A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
+	if len(reHref.FindAllStringSubmatch(out, -1)) != 1 {
+		t.Fatalf("unfiltered query limit: %s", out)
+	}
+	out = c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
+		<prop><A:address-data/></prop><A:filter><A:prop-filter name="FN"><A:text-match match-type="equals">c</A:text-match></A:prop-filter></A:filter>
+		<A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
+	contains(t, out, book+"c.vcf", "FN:c")
+	lacks(t, out, book+"a.vcf", book+"b.vcf")
+	out = c.want(207, "PROPFIND", book, `<propfind xmlns="DAV:" xmlns:A="urn:ietf:params:xml:ns:carddav"><prop><A:address-data/></prop></propfind>`, "Depth", "1")
+	contains(t, out, "FN:a", "FN:b", "FN:c")
+	out = c.want(207, "REPORT", book, `<A:addressbook-multiget xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:"><prop><A:address-data/></prop><href>`+
+		book+`b.vcf</href></A:addressbook-multiget>`)
+	contains(t, out, "FN:b")
+}
+
+func TestDAVContactEmailPreferenceSync(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	ann := e.user("ann@example.test", false)
+	c, web := e.dav(ann), e.login("ann@example.test")
+	book := c.home + "contacts/book/"
+	path := book + "multi.vcf"
+	c.want(201, "PUT", path, vcard("multi", `
+FN:Multi
+EMAIL;TYPE=HOME,PREF:a@example.test
+EMAIL;TYPE=WORK:b@example.test`), "If-None-Match", "*")
+
+	contacts, err := e.st.ListContacts(context.Background(), ann.ID, "", true, 0)
+	if err != nil || len(contacts) != 1 {
+		t.Fatalf("contacts: %+v, %v", contacts, err)
+	}
+	contact := contacts[0]
+	if contact.Email != "a@example.test" {
+		t.Fatalf("initial preferred email = %q", contact.Email)
+	}
+	web.must("PUT", "/api/contacts/"+strconv.FormatInt(contact.ID, 10), map[string]string{
+		"email": "b@example.test", "name": contact.Name, "phone": contact.Phone, "notes": contact.Notes,
+	}, nil)
+
+	assertEmails := func(data string) {
+		t.Helper()
+		card, err := ical.ParseVCard([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"b@example.test", "a@example.test"}
+		if got := strings.Join(card.Person().Emails, ","); got != strings.Join(want, ",") {
+			t.Fatalf("email order = %v, want %v", card.Person().Emails, want)
+		}
+	}
+	got := c.want(200, "GET", path, "")
+	assertEmails(got)
+	c.want(204, "PUT", path, got, "If-Match", c.etag(path))
+	assertEmails(c.want(200, "GET", path, ""))
 }

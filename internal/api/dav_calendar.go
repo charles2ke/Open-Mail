@@ -64,51 +64,41 @@ func parseExtra(data []byte) map[string]*ical.Component {
 // extraOf returns what to keep of the events beyond their rows. Alarms of
 // apps of users the calendar is shared with are left out: they would ring
 // for the owner. The owner's stay instead.
-func extraOf(evs []*ical.Event, old map[string]*ical.Component, owner bool) []byte {
-	build := func(maxLine int) []byte {
-		root := &ical.Component{Name: "VCALENDAR"}
-		for _, ev := range evs {
-			if ev.Source == nil {
-				continue
-			}
-			key := rowKey(ev.RecurrenceID)
-			x := &ical.Component{Name: "VEVENT"}
-			x.Add(extraRow, key)
-			x.AddText(extraLocation, ev.Location)
-			for _, p := range ev.Source.Props {
-				if !storedProps[p.Name] && len(p.Value) <= maxLine {
-					x.Props = append(x.Props, p)
-				}
-			}
-			from := ev.Source
-			if !owner {
-				from = old[key]
-			}
-			if from != nil {
-				for _, c := range from.Children {
-					if c.Name == "VALARM" {
-						x.Children = append(x.Children, c)
-					}
-				}
-			}
-			if len(x.Props) > 2 || len(x.Children) > 0 {
-				root.Children = append(root.Children, x)
+func extraOf(evs []*ical.Event, old map[string]*ical.Component, owner bool) ([]byte, bool) {
+	root := &ical.Component{Name: "VCALENDAR"}
+	for _, ev := range evs {
+		if ev.Source == nil {
+			continue
+		}
+		key := rowKey(ev.RecurrenceID)
+		x := &ical.Component{Name: "VEVENT"}
+		x.Add(extraRow, key)
+		x.AddText(extraLocation, ev.Location)
+		for _, p := range ev.Source.Props {
+			if !storedProps[p.Name] {
+				x.Props = append(x.Props, p)
 			}
 		}
-		if len(root.Children) == 0 {
-			return nil
+		from := ev.Source
+		if !owner {
+			from = old[key]
 		}
-		return root.Encode()
+		if from != nil {
+			for _, c := range from.Children {
+				if c.Name == "VALARM" {
+					x.Children = append(x.Children, c)
+				}
+			}
+		}
+		if len(x.Props) > 2 || len(x.Children) > 0 {
+			root.Children = append(root.Children, x)
+		}
 	}
-	data := build(maxDAVExtra)
-	if len(data) > maxDAVExtra {
-		// Most likely inline attachments.
-		data = build(1000)
+	if len(root.Children) == 0 {
+		return nil, true
 	}
-	if len(data) > maxDAVExtra {
-		return nil
-	}
-	return data
+	data := root.Encode()
+	return data, len(data) <= maxDAVExtra
 }
 
 // eventData returns the iCalendar object of the rows of an event.
@@ -228,6 +218,42 @@ func (d *davReq) serverSchedules(evs []*ical.Event) bool {
 	return true
 }
 
+// putSchedules reports whether this PUT is to be scheduled by the server.
+// The organizer controls invitations; only the user's attendee controls
+// replies. An unrelated attendee's agent must not suppress either action.
+func (d *davReq) putSchedules(evs []*ical.Event, before []*store.CalendarEvent, isOwn func(string) bool) bool {
+	invitation := slices.ContainsFunc(before, (*store.CalendarEvent).Invitation)
+	if !invitation && len(before) == 0 {
+		for _, ev := range evs {
+			if ev.Organizer != nil && !isOwn(ev.Organizer.Email) {
+				invitation = true
+				break
+			}
+		}
+	}
+	if invitation {
+		return !strings.EqualFold(d.r.Header.Get("Schedule-Reply"), "F")
+	}
+	for _, ev := range evs {
+		for _, p := range ev.Source.GetAll("ORGANIZER") {
+			if agent := p.Param("SCHEDULE-AGENT"); agent != "" && !strings.EqualFold(agent, "SERVER") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *davReq) serverReplyRows(rows []*store.CalendarEvent) []*store.CalendarEvent {
+	if strings.EqualFold(d.r.Header.Get("Schedule-Reply"), "F") {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(rows), func(row *store.CalendarEvent) bool {
+		g := row.Guest(row.InvitedAs)
+		return g != nil && g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER")
+	})
+}
+
 func masterOf(rows []*store.CalendarEvent) *store.CalendarEvent {
 	if len(rows) > 0 && rows[0].RecurrenceID.IsZero() {
 		return rows[0]
@@ -276,14 +302,18 @@ func (d *davReq) putEvent(ctx context.Context, res *davRes) error {
 	if !owner && (slices.ContainsFunc(before, ownerOnlyEvent) || slices.ContainsFunc(rows, ownerOnlyEvent)) {
 		return davFail(http.StatusForbidden, "<D:need-privileges/>", "only the owner of the calendar can change meetings and out-of-office events")
 	}
-	if err := d.st.PutDAVEvent(ctx, res.cal.ID, res.name, rev, rows, extraOf(evs, oldExtra, owner)); err != nil {
+	extra, ok := extraOf(evs, oldExtra, owner)
+	if !ok {
+		return davFail(http.StatusRequestEntityTooLarge, "<C:max-resource-size/>", "event properties are too large to preserve")
+	}
+	if err := d.st.PutDAVEvent(ctx, res.cal.ID, res.name, rev, rows, extra); err != nil {
 		return err
 	}
 	after, err := d.st.EventSeries(ctx, res.cal.ID, rows[0].UID)
 	if err != nil {
 		return err
 	}
-	if d.serverSchedules(evs) {
+	if d.putSchedules(evs, before, isOwn) {
 		if len(before) == 0 {
 			for _, r := range after {
 				if r.Invitation() && r.MyStatus() != store.PartNeedsAction {
@@ -291,6 +321,7 @@ func (d *davReq) putEvent(ctx context.Context, res *davRes) error {
 				}
 			}
 		}
+		replies = d.serverReplyRows(replies)
 		for _, status := range []string{store.PartAccepted, store.PartTentative, store.PartDeclined} {
 			group := slices.DeleteFunc(slices.Clone(replies), func(r *store.CalendarEvent) bool { return r.MyStatus() != status })
 			d.sendReplies(ctx, d.u, group, status, "")
@@ -512,14 +543,16 @@ func (d *davReq) deleteEvent(ctx context.Context, res *davRes) error {
 	if res.cal.Role != store.RoleOwner && slices.ContainsFunc(before, ownerOnlyEvent) {
 		return davFail(http.StatusForbidden, "<D:need-privileges/>", "only the owner of the calendar can change meetings and out-of-office events")
 	}
-	notify := d.serverSchedules(nil)
-	if before[0].Invitation() {
-		err = d.deleteInvitation(ctx, d.u, before[0], before, masterOf(before), false, time.Time{}, notify)
-	} else {
-		err = d.deleteOwnEvent(ctx, d.u, before[0], before, masterOf(before), "all", time.Time{}, notify)
-	}
-	if err != nil {
+	if err := d.st.DeleteDAVEvent(ctx, res.cal.ID, res.name, res.obj.Rev); err != nil {
 		return err
+	}
+	if before[0].Invitation() {
+		open := slices.DeleteFunc(slices.Clone(before), func(x *store.CalendarEvent) bool {
+			return x.MyStatus() == store.PartDeclined
+		})
+		d.sendReplies(ctx, d.u, d.serverReplyRows(open), store.PartDeclined, "")
+	} else if d.serverSchedules(nil) {
+		d.notifyGuests(ctx, d.u, before, nil, time.Time{})
 	}
 	d.w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -602,10 +635,30 @@ func (d *davReq) filterVEvent(ctx context.Context, coll *davRes, list []*davRes,
 		if err != nil {
 			return nil, err
 		}
+		overrides := map[string]map[int64]bool{}
+		for _, r := range rows {
+			if !r.RecurrenceID.IsZero() {
+				if overrides[r.UID] == nil {
+					overrides[r.UID] = map[int64]bool{}
+				}
+				overrides[r.UID][r.RecurrenceID.Unix()] = true
+			}
+		}
 		in := map[string]bool{}
 		for _, r := range rows {
-			if !in[r.UID] && len(r.Instances(from, to, 1)) > 0 {
+			if in[r.UID] {
+				continue
+			}
+			limit := 1
+			if r.RecurrenceID.IsZero() && r.RRule != "" {
+				limit += len(overrides[r.UID])
+			}
+			for _, t := range r.Instances(from, to, limit) {
+				if r.RecurrenceID.IsZero() && r.RRule != "" && overrides[r.UID][t.Unix()] {
+					continue
+				}
 				in[r.UID] = true
+				break
 			}
 		}
 		list = slices.DeleteFunc(list, func(r *davRes) bool { return !in[r.obj.UID] })

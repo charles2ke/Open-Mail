@@ -27,6 +27,13 @@ var ErrNotFound = errors.New("not found")
 // ErrConflict is returned when a record would violate a uniqueness rule.
 var ErrConflict = errors.New("already exists")
 
+// ErrTwoFactorRequired means the account password was correct but no second
+// factor code was supplied.
+var ErrTwoFactorRequired = errors.New("enter the code from your authenticator app")
+
+// ErrWrongCode means the supplied second factor was wrong or already used.
+var ErrWrongCode = errors.New("that code is not correct or was already used")
+
 // ValidationError describes invalid user input.
 type ValidationError struct{ Msg string }
 

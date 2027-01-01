@@ -208,25 +208,87 @@ func (a *Authenticator) Login(ctx context.Context, source, remote, username, pas
 // correct password. recovery reports whether a recovery code was used.
 func (a *Authenticator) LoginWeb(ctx context.Context, remote, username, password, code string) (u *store.User, recovery bool, err error) {
 	u, err = a.attempt(ctx, store.SourceWeb, remote, username, func(login string) (*store.User, error) {
-		u, err := a.check(ctx, func() (*store.User, error) { return a.st.Authenticate(ctx, login, password) })
-		if err != nil || !u.TwoFactor {
-			return u, err
-		}
-		if strings.TrimSpace(code) == "" {
-			return nil, ErrTwoFactorRequired
-		}
-		if !a.byCode.Begin(login) {
+		if strings.TrimSpace(code) != "" && !a.byCode.Begin(login) {
 			return nil, ErrThrottled
 		}
-		recovery, err = a.st.UseSecondFactor(ctx, u.ID, code)
-		wrong := errors.Is(err, store.ErrInvalidCredentials)
-		a.byCode.End(wrong, login)
-		if wrong {
-			return nil, ErrWrongCode
+		u, err := a.check(ctx, func() (*store.User, error) {
+			var err error
+			u, recovery, err = a.st.AuthenticateWeb(ctx, login, password, code)
+			return u, err
+		})
+		if strings.TrimSpace(code) != "" {
+			a.byCode.End(errors.Is(err, store.ErrWrongCode), login)
 		}
-		return u, err
+		switch {
+		case errors.Is(err, store.ErrTwoFactorRequired):
+			return nil, ErrTwoFactorRequired
+		case errors.Is(err, store.ErrWrongCode):
+			return nil, ErrWrongCode
+		default:
+			return u, err
+		}
 	})
 	return u, recovery, err
+}
+
+// LoginWebSession verifies credentials and creates the session atomically with
+// 2FA state consumption and enrollment revocation.
+func (a *Authenticator) LoginWebSession(ctx context.Context, remote, username, password, code, userAgent string,
+	policy store.SessionPolicy) (u *store.User, recovery bool, token, csrf string, err error) {
+	u, recovery, token, csrf, err = a.attemptSession(ctx, remote, username, func(login string) (*store.User, bool, string, string, error) {
+		if strings.TrimSpace(code) != "" && !a.byCode.Begin(login) {
+			return nil, false, "", "", ErrThrottled
+		}
+		u, recovery, token, csrf, err := a.checkSession(ctx, func() (*store.User, bool, string, string, error) {
+			return a.st.LoginWebSession(ctx, login, password, code,
+				RemoteIP(remote), userAgent, policy)
+		})
+		if strings.TrimSpace(code) != "" {
+			a.byCode.End(errors.Is(err, store.ErrWrongCode), login)
+		}
+		switch {
+		case errors.Is(err, store.ErrTwoFactorRequired):
+			return nil, false, "", "", ErrTwoFactorRequired
+		case errors.Is(err, store.ErrWrongCode):
+			return nil, false, "", "", ErrWrongCode
+		default:
+			return u, recovery, token, csrf, err
+		}
+	})
+	return u, recovery, token, csrf, err
+}
+
+func (a *Authenticator) attemptSession(ctx context.Context, remote, username string,
+	verify func(login string) (*store.User, bool, string, string, error)) (*store.User, bool, string, string, error) {
+	ipKey := ClientKey(remote)
+	login := email.NormalizeAddress(username)
+	if !a.byIP.Begin(ipKey) {
+		return nil, false, "", "", ErrThrottled
+	}
+	if !a.byLogin.Begin(login) {
+		a.byIP.End(false, ipKey)
+		return nil, false, "", "", ErrThrottled
+	}
+	failed := false
+	defer func() {
+		a.byIP.End(failed, ipKey)
+		a.byLogin.End(failed, login)
+	}()
+	u, recovery, token, csrf, err := verify(login)
+	switch {
+	case err == nil:
+		a.byLogin.Reset(login)
+		return u, recovery, token, csrf, nil
+	case errors.Is(err, store.ErrInvalidCredentials):
+		failed = true
+		a.auditFailure(ctx, store.SourceWeb, remote, login, "wrong password")
+	case errors.Is(err, ErrWrongCode):
+		failed = true
+		a.auditFailure(ctx, store.SourceWeb, remote, login, "wrong two-factor code")
+	case errors.Is(err, store.ErrAppPasswordRequired):
+		return nil, false, "", "", store.ErrInvalidCredentials
+	}
+	return nil, false, "", "", err
 }
 
 // VerifyPassword checks the account password of a user who is signed in to
@@ -236,6 +298,22 @@ func (a *Authenticator) VerifyPassword(ctx context.Context, remote, username, pa
 		return a.check(ctx, func() (*store.User, error) { return a.st.Authenticate(ctx, login, password) })
 	})
 	return err
+}
+
+// EnableTwoFactor verifies an enrollment code under the per-account code
+// limiter before atomically enabling 2FA.
+func (a *Authenticator) EnableTwoFactor(ctx context.Context, userID int64, username, code, keepToken string) ([]string, error) {
+	login := email.NormalizeAddress(username)
+	if !a.byCode.Begin(login) {
+		return nil, ErrThrottled
+	}
+	codes, err := a.st.EnableTwoFactor(ctx, userID, code, keepToken)
+	wrong := errors.Is(err, store.ErrWrongCode)
+	a.byCode.End(wrong, login)
+	if wrong {
+		return nil, ErrWrongCode
+	}
+	return codes, err
 }
 
 // attempt runs verify within the limits on failures. verify gets the
@@ -302,6 +380,17 @@ func (a *Authenticator) check(ctx context.Context, verify func() (*store.User, e
 		defer func() { <-a.checks }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	return verify()
+}
+
+func (a *Authenticator) checkSession(ctx context.Context,
+	verify func() (*store.User, bool, string, string, error)) (*store.User, bool, string, string, error) {
+	select {
+	case a.checks <- struct{}{}:
+		defer func() { <-a.checks }()
+	case <-ctx.Done():
+		return nil, false, "", "", ctx.Err()
 	}
 	return verify()
 }

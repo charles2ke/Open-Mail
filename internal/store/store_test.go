@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charles2ke/TitoMail/internal/totp"
 )
 
 func init() { PasswordCost = 4 }
@@ -765,5 +767,40 @@ func TestDatabaseFilesArePrivate(t *testing.T) {
 	}
 	if err := b.Ping(ctx); err != nil {
 		t.Errorf("Ping: %v", err)
+	}
+}
+
+func TestLegacyPendingTwoFactorSetupCannotEnable(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u := newTestUser(t, s, "legacy-2fa@example.test")
+
+	secret, err := s.BeginTwoFactor(ctx, u.ID, "bound-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE two_factor SET setup_token = '' WHERE user_id = ?`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTwoFactor(ctx, u.ID, code, "bound-session"); err == nil {
+		t.Fatal("legacy unbound pending setup was enabled")
+	}
+	st, err := s.GetTwoFactor(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Enabled {
+		t.Fatal("legacy pending setup changed enabled state")
+	}
+	replacement, err := s.BeginTwoFactor(ctx, u.ID, "bound-session")
+	if err != nil {
+		t.Fatalf("replace legacy pending setup: %v", err)
+	}
+	if replacement == "" {
+		t.Fatal("replacement setup returned an empty secret")
 	}
 }

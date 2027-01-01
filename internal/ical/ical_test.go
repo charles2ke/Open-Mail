@@ -2,6 +2,7 @@ package ical
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -475,5 +476,107 @@ func TestParseLimits(t *testing.T) {
 	}
 	if got := UnescapeText(EscapeText("a;b,c\\d\ne")); got != "a;b,c\\d\ne" {
 		t.Errorf("text round trip %q", got)
+	}
+}
+
+func TestVCardPreferenceAndTelephoneValues(t *testing.T) {
+	card, err := ParseVCard([]byte("BEGIN:VCARD\nVERSION:4.0\nFN:Example\n" +
+		"EMAIL;PREF=50:middle@example.test\nEMAIL;PREF=10:second@example.test\n" +
+		"EMAIL;PREF=1:first@example.test\nEMAIL;TYPE=HOME,PREF:legacy@example.test\n" +
+		"EMAIL:other@example.test\nTEL;VALUE=uri:tel:+1-555-0100;ext=42\nEND:VCARD\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	person := card.Person()
+	wantEmails := []string{"first@example.test", "legacy@example.test", "second@example.test", "middle@example.test", "other@example.test"}
+	if strings.Join(person.Emails, ",") != strings.Join(wantEmails, ",") {
+		t.Errorf("email preference order = %v, want %v", person.Emails, wantEmails)
+	}
+	card.SetEmail("middle@example.test")
+	if got := strings.Join(card.Person().Emails, ","); got != "middle@example.test,first@example.test,legacy@example.test,second@example.test,other@example.test" {
+		t.Errorf("updated vCard 4 email preference order = %q", got)
+	}
+	if !strings.Contains(string(card.Encode()), "EMAIL;PREF=2;TYPE=HOME:legacy@example.test") {
+		t.Error("legacy TYPE=PREF address lost its rank after promotion")
+	}
+	if person.Phone != "+1-555-0100;ext=42" {
+		t.Errorf("phone = %q, want URI extension preserved", person.Phone)
+	}
+
+	card.SetPhone("555 0200")
+	if got := string(card.Encode()); !strings.Contains(got, "TEL;VALUE=text:555 0200\r\n") {
+		t.Errorf("edited vCard 4 telephone is not explicitly text: %s", got)
+	}
+	if got := card.Person().Phone; got != "555 0200" {
+		t.Errorf("edited vCard 4 text telephone = %q", got)
+	}
+
+	emptyCard, err := ParseVCard([]byte("BEGIN:VCARD\nVERSION:4.0\nFN:Example\nEND:VCARD\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyCard.SetPhone("555 0300")
+	if got := string(emptyCard.Encode()); !strings.Contains(got, "TEL;VALUE=text:555 0300\r\n") {
+		t.Errorf("new vCard 4 telephone is not explicitly text: %s", got)
+	}
+
+	card3, err := ParseVCard([]byte("BEGIN:VCARD\nVERSION:3.0\nFN:Example\n" +
+		"TEL;VALUE=uri:tel:+1-555-0100;ext=42\nEND:VCARD\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := card3.Person().Phone; got != "+1-555-0100" {
+		t.Errorf("vCard 3 URI telephone = %q, want legacy parameter stripping", got)
+	}
+	card3.SetPhone("555 0400")
+	if got := string(card3.Encode()); !strings.Contains(got, "TEL:555 0400\r\n") || strings.Contains(got, "VALUE=uri") {
+		t.Errorf("vCard 3 URI telephone edit did not become text: %s", got)
+	}
+}
+
+func TestVCardSetEmailPreservesRemainingPreferenceOrder(t *testing.T) {
+	card, err := ParseVCard([]byte("BEGIN:VCARD\nVERSION:4.0\nFN:Example\n" +
+		"EMAIL;PREF=1:a@example.test\nEMAIL:b@example.test\n" +
+		"EMAIL:d@example.test\nEMAIL;PREF=2:c@example.test\nEMAIL;PREF=100:e@example.test\nEND:VCARD\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.SetEmail("b@example.test")
+	updated, err := ParseVCard(card.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"b@example.test", "a@example.test", "c@example.test", "e@example.test", "d@example.test"}
+	if got := strings.Join(updated.Person().Emails, ","); got != strings.Join(want, ",") {
+		t.Fatalf("email preference order = %v, want %v", updated.Person().Emails, want)
+	}
+	if strings.Contains(string(updated.Encode()), "PREF=101:e@example.test") {
+		t.Fatal("incremented PREF=100 beyond the supported range")
+	}
+}
+
+func TestVCardSetEmailPreservesOverflowPreferenceOrder(t *testing.T) {
+	var data strings.Builder
+	data.WriteString("BEGIN:VCARD\nVERSION:4.0\nFN:Example\nEMAIL:promoted@example.test\n")
+	want := []string{"promoted@example.test"}
+	for rank := 100; rank >= 1; rank-- {
+		value := strconv.Itoa(rank)
+		data.WriteString("EMAIL;PREF=" + value + ":rank" + value + "@example.test\n")
+	}
+	for rank := 1; rank <= 100; rank++ {
+		want = append(want, "rank"+strconv.Itoa(rank)+"@example.test")
+	}
+	data.WriteString("END:VCARD\n")
+	card, err := ParseVCard([]byte(data.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.SetEmail("promoted@example.test")
+	updated, err := ParseVCard(card.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := updated.Person().Emails; !slices.Equal(got, want) {
+		t.Fatalf("email preference order = %v, want %v", got, want)
 	}
 }

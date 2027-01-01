@@ -220,6 +220,32 @@ func TestImportResumesAfterInterruption(t *testing.T) {
 	}
 }
 
+func TestImportSourceIdentityPreservesUsernameCase(t *testing.T) {
+	upper := sourceAccount("User", "IMAP.Example.test", "993")
+	lower := sourceAccount("user", "imap.example.test", "993")
+	if upper == lower {
+		t.Fatal("case-distinct IMAP usernames share an import source identity")
+	}
+	if got := sourceAccount("User", "imap.example.test", "993"); got != upper {
+		t.Errorf("case-insensitive host identity = %q, want %q", got, upper)
+	}
+}
+
+func TestImportResumeIdentityIncludesPort(t *testing.T) {
+	first, second := newAccount(t, "me@old.test", 0), newAccount(t, "me@old.test", 0)
+	dst := newAccount(t, "me@new.test", 0)
+	first.add(t, "INBOX", raw("first server"))
+	second.add(t, "INBOX", raw("second server"))
+
+	dst.run(t, first.serve(t), Result{Added: 1})
+	dst.run(t, second.serve(t), Result{Added: 1})
+
+	got := dst.list(t, "INBOX")
+	if len(got) != 2 || got[0].Subject != "first server" || got[1].Subject != "second server" {
+		t.Fatalf("INBOX = %+v, want messages from both source servers", got)
+	}
+}
+
 func TestImportStopsWhenQuotaIsReached(t *testing.T) {
 	src, dst := newAccount(t, "me@old.test", 0), newAccount(t, "me@new.test", 400)
 	for i := range 5 {
@@ -299,6 +325,15 @@ func TestPlan(t *testing.T) {
 	want := []string{"INBOX=inbox|", "[Gmail]/Sent Mail=sent|", "Travel=archive|Travel", "[Gmail]/All Mail=archive|"}
 	if got := short(gmail); !reflect.DeepEqual(got, want) {
 		t.Errorf("gmail = %q, want %q", got, want)
+	}
+	gmailLabels := plan([]*imap.ListData{l("Sent"), l("Archive"), l("Spam")}, true)
+	want = []string{
+		"Archive=archive|Archive",
+		"Sent=archive|Sent",
+		"Spam=archive|Spam",
+	}
+	if got := short(gmailLabels); !reflect.DeepEqual(got, want) {
+		t.Errorf("Gmail labels = %q, want %q", got, want)
 	}
 	// Names are used only if no folder is marked as special.
 	other := plan([]*imap.ListData{l("Sent Items"), l("Sent"), l("Sent Mail", imap.MailboxAttrSent), l("Junk Email"), l("INBOX")}, false)

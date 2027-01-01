@@ -9,13 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charles2ke/TitoMail/internal/email"
 	"github.com/charles2ke/TitoMail/internal/totp"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
 	recoveryCodeCount = 10
 	maxAppPasswords   = 50
 	appPasswordLength = 20
+	setupLifetime     = 15 * time.Minute
 )
 
 var codeEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -65,12 +68,39 @@ func (s *Store) GetTwoFactor(ctx context.Context, userID int64) (TwoFactorStatus
 
 // BeginTwoFactor stores a new authenticator secret, which takes effect once
 // EnableTwoFactor confirms that the user's app produces its codes.
-func (s *Store) BeginTwoFactor(ctx context.Context, userID int64) (secret string, err error) {
+func (s *Store) BeginTwoFactor(ctx context.Context, userID int64, keepTokens ...string) (secret string, err error) {
 	secret = totp.NewSecret()
 	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO two_factor(user_id, secret, created_at) VALUES (?, ?, ?)
-			ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, last_step = 0, created_at = excluded.created_at
-			WHERE enabled = 0`, userID, secret, nowUnix())
+		var enabled bool
+		var created int64
+		var setupToken string
+		err := tx.QueryRowContext(ctx, `SELECT enabled, created_at, setup_token FROM two_factor WHERE user_id = ?`, userID).Scan(&enabled, &created, &setupToken)
+		if err == nil {
+			if enabled {
+				return invalid("two-factor authentication is already on")
+			}
+			if nowUnix()-created < int64(setupLifetime/time.Second) {
+				token := ""
+				if len(keepTokens) > 0 {
+					token = hashToken(keepTokens[0])
+				}
+				// An empty token denotes a pre-binding legacy row. A password-
+				// confirmed setup may replace it instead of waiting for expiry.
+				if setupToken != "" && setupToken != token {
+					return invalid("an unfinished setup is already in progress")
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		token := ""
+		if len(keepTokens) > 0 {
+			token = hashToken(keepTokens[0])
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO two_factor(user_id, secret, enabled, last_step, created_at, setup_token)
+			VALUES (?, ?, 0, 0, ?, ?)
+			ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, enabled = 0, last_step = 0,
+			created_at = excluded.created_at, setup_token = excluded.setup_token`, userID, secret, nowUnix(), token)
 		if err != nil {
 			return err
 		}
@@ -89,7 +119,9 @@ func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepTok
 	err = s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
 		var secret string
 		var enabled bool
-		err := tx.QueryRowContext(ctx, `SELECT secret, enabled FROM two_factor WHERE user_id = ?`, userID).Scan(&secret, &enabled)
+		var created int64
+		var setupToken string
+		err := tx.QueryRowContext(ctx, `SELECT secret, enabled, created_at, setup_token FROM two_factor WHERE user_id = ?`, userID).Scan(&secret, &enabled, &created, &setupToken)
 		if errors.Is(err, sql.ErrNoRows) {
 			return invalid("start the two-factor setup first")
 		} else if err != nil {
@@ -98,9 +130,20 @@ func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepTok
 		if enabled {
 			return invalid("two-factor authentication is already on")
 		}
+		if nowUnix()-created >= int64(setupLifetime/time.Second) {
+			return invalid("the two-factor setup has expired; start it again")
+		}
+		// Rows created before setup binding (or by a failed migration) have an
+		// empty setup token. Never allow those legacy pending setups to enable.
+		if setupToken == "" {
+			return invalid("the two-factor setup is invalid; start it again")
+		}
+		if setupToken != hashToken(keepToken) {
+			return invalid("the two-factor setup belongs to another session")
+		}
 		step, ok := totp.Match(secret, normalizeCode(code), time.Now(), 0)
 		if !ok {
-			return invalid("that code is not correct; check that the clock of your device is right and try again")
+			return ErrWrongCode
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE two_factor SET enabled = 1, last_step = ? WHERE user_id = ?`, step, userID); err != nil {
 			return err
@@ -186,6 +229,115 @@ func (s *Store) UseSecondFactor(ctx context.Context, userID int64, code string) 
 		return nil
 	})
 	return recovery, err
+}
+
+// AuthenticateWeb verifies the password and second factor outside the write
+// lock. It is used by in-session confirmations, not to create login sessions.
+func (s *Store) AuthenticateWeb(ctx context.Context, addr, password, code string) (*User, bool, error) {
+	u, err := s.UserByEmail(ctx, email.NormalizeAddress(addr))
+	if errors.Is(err, ErrNotFound) {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(password))
+		return nil, false, ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil || u.Disabled {
+		return nil, false, ErrInvalidCredentials
+	}
+	if !u.TwoFactor {
+		return u, false, nil
+	}
+	code = normalizeCode(code)
+	if strings.TrimSpace(code) == "" {
+		return nil, false, ErrTwoFactorRequired
+	}
+	recovery, err := s.UseSecondFactor(ctx, u.ID, code)
+	if errors.Is(err, ErrInvalidCredentials) {
+		return nil, false, ErrWrongCode
+	}
+	return u, recovery, err
+}
+
+// LoginWebSession authenticates and inserts the login session in the same
+// serialized transaction as second-factor consumption and account-state checks.
+// Password hashing happens before that transaction, so bcrypt never holds the
+// global write lock.
+func (s *Store) LoginWebSession(ctx context.Context, addr, password, code, ip, userAgent string,
+	policy SessionPolicy) (u *User, recovery bool, token, csrf string, err error) {
+	u, err = s.UserByEmail(ctx, email.NormalizeAddress(addr))
+	if errors.Is(err, ErrNotFound) {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(password))
+		return nil, false, "", "", ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, false, "", "", err
+	}
+	passwordHash := u.PasswordHash
+	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil || u.Disabled {
+		return nil, false, "", "", ErrInvalidCredentials
+	}
+
+	token, csrf = randomToken(32), randomToken(24)
+	now := time.Now()
+	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		var enabled bool
+		var currentHash string
+		var disabled bool
+		err := tx.QueryRowContext(ctx, `SELECT password_hash, disabled,
+			EXISTS(SELECT 1 FROM two_factor WHERE user_id = users.id AND enabled = 1)
+			FROM users WHERE id = ?`, u.ID).Scan(&currentHash, &disabled, &enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalidCredentials
+		}
+		if err != nil {
+			return err
+		}
+		if disabled || currentHash != passwordHash {
+			return ErrInvalidCredentials
+		}
+		u.TwoFactor = enabled
+		code = normalizeCode(code)
+		if enabled {
+			if strings.TrimSpace(code) == "" {
+				return ErrTwoFactorRequired
+			}
+			var secret string
+			var last int64
+			err := tx.QueryRowContext(ctx, `SELECT secret, last_step FROM two_factor WHERE user_id = ? AND enabled = 1`,
+				u.ID).Scan(&secret, &last)
+			if err != nil {
+				return err
+			}
+			if step, ok := totp.Match(secret, code, time.Now(), last); ok {
+				if _, err := tx.ExecContext(ctx, `UPDATE two_factor SET last_step = ? WHERE user_id = ?`, step, u.ID); err != nil {
+					return err
+				}
+			} else {
+				res, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ? AND hash = ?`,
+					u.ID, hashToken(code))
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n == 0 {
+					return ErrWrongCode
+				}
+				recovery = true
+			}
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO sessions(id, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, hashToken(token), u.ID, csrf, now.Unix(), now.Unix(),
+			now.Add(policy.idle()).Unix(), ip, truncate(userAgent, 300))
+		return err
+	})
+	if err != nil {
+		token, csrf = "", ""
+	}
+	return u, recovery, token, csrf, err
 }
 
 // AppPassword is a password for one mail, calendar or contacts app. It works

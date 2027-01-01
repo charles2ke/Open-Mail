@@ -333,6 +333,8 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrThrottled):
 		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, auth.ErrWrongCode), errors.Is(err, store.ErrWrongCode):
+		writeError(w, http.StatusBadRequest, "that code is not correct or was already used")
 	case errors.Is(err, delivery.ErrVirusScan):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.As(err, &infected):

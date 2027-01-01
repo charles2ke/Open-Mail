@@ -355,6 +355,10 @@ is running.
   kept. Gmail labels become labels.
 - Running it again continues where it stopped and adds only new messages.
   Later changes to imported messages, such as reading them, aren't copied.
+- Import checkpoints now distinguish server ports and preserve the username's
+  case. Checkpoints created by older versions may not match, so upgrading
+  during or after an import can cause previously imported messages to be
+  imported again.
 - `--oauth` signs in with an OAuth 2.0 access token, which you have to get
   yourself, for providers that don't accept passwords.
 - `--tls` is `tls` (the default), `starttls` or `none` (unencrypted).

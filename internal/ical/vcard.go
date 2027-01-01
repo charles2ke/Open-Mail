@@ -3,6 +3,8 @@ package ical
 import (
 	"bytes"
 	"errors"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -120,42 +122,47 @@ func (c *VCard) UID() string { return c.first("UID") }
 // SetUID sets the card's UID.
 func (c *VCard) SetUID(uid string) { c.set(c.index("UID"), "UID", EscapeText(uid)) }
 
-func preferred(p *Prop) bool {
-	if p.Param("PREF") != "" {
-		return true
+func preferenceRank(p *Prop) int {
+	rank := 101
+	for _, v := range p.Params["PREF"] {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 && n <= 100 && n < rank {
+			rank = n
+		}
 	}
 	for _, t := range p.Params["TYPE"] {
 		for _, v := range strings.Split(t, ",") {
 			if strings.EqualFold(v, "pref") {
-				return true
+				rank = min(rank, 1)
 			}
 		}
 	}
-	return false
+	return rank
 }
 
 // index returns the first line of the property that is not empty, a
-// preferred one if there is any, or -1.
+// most preferred one if there is any, or -1.
 func (c *VCard) index(name string) int {
 	found := -1
+	foundRank := 102
 	for i, l := range c.lines {
 		if l.name != name || l.prop == nil || strings.TrimSpace(l.prop.Value) == "" {
 			continue
 		}
-		if preferred(l.prop) {
-			return i
-		}
-		if found < 0 {
-			found = i
+		rank := preferenceRank(l.prop)
+		if found < 0 || rank < foundRank {
+			found, foundRank = i, rank
 		}
 	}
 	return found
 }
 
-func cleanPhone(v string) string {
+func cleanPhone(v string, preserveURIParams bool) string {
 	v = strings.TrimSpace(v)
 	if len(v) > 4 && strings.EqualFold(v[:4], "tel:") {
-		v, _, _ = strings.Cut(v[4:], ";")
+		v = v[4:]
+		if !preserveURIParams {
+			v, _, _ = strings.Cut(v, ";")
+		}
 	}
 	return v
 }
@@ -190,16 +197,23 @@ func (c *VCard) Person() Person {
 		}
 	}
 	if i := c.index("TEL"); i >= 0 {
-		p.Phone = cleanPhone(c.lines[i].prop.Text())
+		tel := c.lines[i].prop
+		v4URI := strings.EqualFold(c.first("VERSION"), "4.0") && !strings.EqualFold(tel.Param("VALUE"), "text")
+		p.Phone = cleanPhone(tel.Text(), v4URI)
 	}
-	pref := c.index("EMAIL")
-	if pref >= 0 {
-		p.Emails = append(p.Emails, cleanEmail(c.lines[pref].prop.Text()))
+	type emailValue struct {
+		value string
+		rank  int
 	}
-	for i, l := range c.lines {
-		if l.name == "EMAIL" && i != pref && l.prop != nil && strings.TrimSpace(l.prop.Value) != "" {
-			p.Emails = append(p.Emails, cleanEmail(l.prop.Text()))
+	var emails []emailValue
+	for _, l := range c.lines {
+		if l.name == "EMAIL" && l.prop != nil && strings.TrimSpace(l.prop.Value) != "" {
+			emails = append(emails, emailValue{value: cleanEmail(l.prop.Text()), rank: preferenceRank(l.prop)})
 		}
+	}
+	sort.SliceStable(emails, func(i, j int) bool { return emails[i].rank < emails[j].rank })
+	for _, e := range emails {
+		p.Emails = append(p.Emails, e.value)
 	}
 	return p
 }
@@ -255,14 +269,128 @@ func (c *VCard) SetName(name string) {
 }
 
 // SetEmail changes the preferred address of the card.
-func (c *VCard) SetEmail(addr string) { c.set(c.index("EMAIL"), "EMAIL", EscapeText(addr)) }
+func (c *VCard) SetEmail(addr string) {
+	target := -1
+	for i, l := range c.lines {
+		if l.name == "EMAIL" && l.prop != nil && strings.EqualFold(cleanEmail(l.prop.Text()), addr) {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		c.set(c.index("EMAIL"), "EMAIL", EscapeText(addr))
+		return
+	}
+
+	v4 := strings.EqualFold(c.first("VERSION"), "4.0")
+	if v4 {
+		c.setV4EmailPreference(target)
+		return
+	}
+	for i, l := range c.lines {
+		if l.name != "EMAIL" || l.prop == nil {
+			continue
+		}
+		p := *l.prop
+		removeTypePreference(&p)
+		delete(p.Params, "PREF")
+		if i == target {
+			if p.Params == nil {
+				p.Params = map[string][]string{}
+			}
+			p.Params["TYPE"] = append(p.Params["TYPE"], "PREF")
+		}
+		c.lines[i] = newCardLine(p.line())
+	}
+}
+
+func (c *VCard) setV4EmailPreference(target int) {
+	var ranks []int
+	seen := map[int]bool{}
+	for i, l := range c.lines {
+		if i == target || l.name != "EMAIL" || l.prop == nil {
+			continue
+		}
+		rank := preferenceRank(l.prop)
+		if rank <= 100 && !seen[rank] {
+			ranks = append(ranks, rank)
+			seen[rank] = true
+		}
+	}
+	sort.Ints(ranks)
+	newRanks := make(map[int]int, len(ranks))
+	for i, rank := range ranks {
+		newRanks[rank] = min(i+2, 100)
+	}
+	var overflowIndices []int
+	var overflowLines []cardLine
+	for i, l := range c.lines {
+		if i != target && l.name == "EMAIL" && l.prop != nil && newRanks[preferenceRank(l.prop)] == 100 {
+			overflowIndices = append(overflowIndices, i)
+			overflowLines = append(overflowLines, l)
+		}
+	}
+	// Saturated ranks tie at 100, so their source order must keep the old order.
+	sort.SliceStable(overflowLines, func(i, j int) bool {
+		return preferenceRank(overflowLines[i].prop) < preferenceRank(overflowLines[j].prop)
+	})
+	for i, line := range overflowLines {
+		c.lines[overflowIndices[i]] = line
+	}
+
+	for i, l := range c.lines {
+		if l.name != "EMAIL" || l.prop == nil {
+			continue
+		}
+		p := *l.prop
+		oldRank := preferenceRank(l.prop)
+		removeTypePreference(&p)
+		if i == target {
+			p.SetParam("PREF", "1")
+		} else if rank, ok := newRanks[oldRank]; ok {
+			p.SetParam("PREF", strconv.Itoa(rank))
+		}
+		c.lines[i] = newCardLine(p.line())
+	}
+}
+
+func removeTypePreference(p *Prop) {
+	var types []string
+	for _, value := range p.Params["TYPE"] {
+		for _, kind := range strings.Split(value, ",") {
+			if kind = strings.TrimSpace(kind); kind != "" && !strings.EqualFold(kind, "pref") {
+				types = append(types, kind)
+			}
+		}
+	}
+	if len(types) == 0 {
+		delete(p.Params, "TYPE")
+	} else {
+		p.Params["TYPE"] = types
+	}
+}
 
 // SetPhone changes the preferred phone number of the card.
 func (c *VCard) SetPhone(phone string) {
 	i := c.index("TEL")
 	value := EscapeText(phone)
+	if value == "" {
+		c.set(i, "TEL", value)
+		return
+	}
+	if strings.EqualFold(c.first("VERSION"), "4.0") {
+		if i >= 0 {
+			p := *c.lines[i].prop
+			p.SetParam("VALUE", "text")
+			p.Value = value
+			c.lines[i] = newCardLine(p.line())
+		} else {
+			end := len(c.lines) - 1
+			c.lines = append(c.lines[:end:end], newCardLine("TEL;VALUE=text:"+value), c.lines[end])
+		}
+		return
+	}
 	if i >= 0 && strings.EqualFold(c.lines[i].prop.Param("VALUE"), "uri") {
-		// Numbers typed here need not be valid URIs.
 		delete(c.lines[i].prop.Params, "VALUE")
 	}
 	c.set(i, "TEL", value)

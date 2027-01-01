@@ -48,7 +48,7 @@ func ToICal(e *store.CalendarEvent) *ical.Event {
 				role = "OPT-PARTICIPANT"
 			}
 			ev.Attendees = append(ev.Attendees, ical.Attendee{Email: g.Email, Name: g.Name, PartStat: strings.ToUpper(g.Status),
-				Role: role, RSVP: !strings.EqualFold(g.Email, e.Organizer)})
+				Role: role, ScheduleAgent: g.ScheduleAgent, RSVP: !strings.EqualFold(g.Email, e.Organizer)})
 		}
 	}
 	return ev
@@ -97,7 +97,7 @@ func FromICal(ev *ical.Event) *store.CalendarEvent {
 			status = store.PartNeedsAction
 		}
 		e.Guests = append(e.Guests, store.EventGuest{Email: addr, Name: a.Name, Status: status,
-			Optional: a.Role == "OPT-PARTICIPANT" || a.Role == "NON-PARTICIPANT"})
+			Optional: a.Role == "OPT-PARTICIPANT" || a.Role == "NON-PARTICIPANT", ScheduleAgent: a.ScheduleAgent})
 	}
 	return e
 }
@@ -189,6 +189,9 @@ func (d *Deliverer) sendIMIP(ctx context.Context, u *store.User, from email.Addr
 	if err != nil {
 		return err
 	}
+	if err := d.scanOutgoing(ctx, u.Email, raw); err != nil {
+		return err
+	}
 	_, err = d.st.Enqueue(ctx, &store.QueueEntry{UserID: u.ID, MailFrom: email.NormalizeAddress(from.Address),
 		MessageID: out.MessageID, Subject: m.subject, Data: raw}, []string{m.to.Email}, now)
 	return err
@@ -210,9 +213,24 @@ func guestsOf(rows []*store.CalendarEvent) []store.EventGuest {
 	var out []store.EventGuest
 	for _, r := range rows {
 		for _, g := range r.Guests {
+			if g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER") {
+				continue
+			}
 			if !seen[g.Email] && !strings.EqualFold(g.Email, r.Organizer) {
 				seen[g.Email] = true
 				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
+func guestAddresses(rows []*store.CalendarEvent) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range rows {
+		for _, g := range r.Guests {
+			if !strings.EqualFold(g.Email, r.Organizer) {
+				out[g.Email] = true
 			}
 		}
 	}
@@ -291,10 +309,7 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 				subject: "Canceled event: " + subjectOf(evs[0]), intro: "This event has been canceled."})
 		}
 	default:
-		invited := map[string]bool{}
-		for _, g := range guestsOf(before) {
-			invited[g.Email] = true
-		}
+		invited, present := guestAddresses(before), guestAddresses(after)
 		for _, g := range guestsOf(after) {
 			var evs []*ical.Event
 			for _, r := range rowsWith(after, g.Email) {
@@ -306,10 +321,9 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 				m.subject, m.intro = "Updated invitation: "+subjectOf(evs[0]), "This event has been changed."
 			}
 			msgs = append(msgs, m)
-			delete(invited, g.Email)
 		}
 		for _, g := range guestsOf(before) {
-			if !invited[g.Email] {
+			if present[g.Email] {
 				continue
 			}
 			evs := cancelledCopies(rowsWith(before, g.Email), after[0].Sequence)

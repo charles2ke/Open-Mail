@@ -74,6 +74,124 @@ func TestDAVTracksEveryChange(t *testing.T) {
 	}
 }
 
+func TestDeleteDAVEventChecksRevision(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	u := newTestUser(t, st, "ann@example.test")
+	cal, err := st.DefaultCalendarID(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2030, 1, 7, 9, 0, 0, 0, time.UTC)
+	event := func(title string) *CalendarEvent {
+		return &CalendarEvent{UID: "series", Kind: KindEvent, Title: title, Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}
+	}
+	if err := st.PutDAVEvent(ctx, cal, "series.ics", 0, []*CalendarEvent{event("Old")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	old, err := st.DAVEvent(ctx, cal, "series.ics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutDAVEvent(ctx, cal, "series.ics", old.Rev, []*CalendarEvent{event("New")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteDAVEvent(ctx, cal, "series.ics", old.Rev); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("delete with stale revision: %v", err)
+	}
+	if rows, err := st.EventSeries(ctx, cal, "series"); err != nil || len(rows) != 1 || rows[0].Title != "New" {
+		t.Fatalf("event after stale delete: %+v, %v", rows, err)
+	}
+	current, err := st.DAVEvent(ctx, cal, "series.ics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteDAVEvent(ctx, cal, "series.ics", current.Rev); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.EventSeries(ctx, cal, "series"); err != nil || len(rows) != 0 {
+		t.Fatalf("event after delete: %+v, %v", rows, err)
+	}
+	changes, err := st.DAVEvents(ctx, cal, current.Rev)
+	if err != nil || len(changes) != 1 || !changes[0].Deleted {
+		t.Fatalf("deleted object: %+v, %v", changes, err)
+	}
+}
+
+func TestDAVMetadataSurvivesSeriesSplit(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	u := newTestUser(t, st, "ann@example.test")
+	cal, err := st.DefaultCalendarID(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2030, 1, 7, 9, 0, 0, 0, time.UTC)
+	series := &CalendarEvent{UID: "series", Kind: KindEvent, Title: "Original", Start: start,
+		End: start.Add(time.Hour), TimeZone: "UTC", RRule: "FREQ=DAILY;COUNT=3"}
+	const metadata = "serialized DAV metadata"
+	if err := st.PutDAVEvent(ctx, cal, "series.ics", 0, []*CalendarEvent{series}, []byte(metadata)); err != nil {
+		t.Fatal(err)
+	}
+	next := &CalendarEvent{CalendarID: cal, Kind: KindEvent, Title: "Following", Start: start.AddDate(0, 0, 1),
+		End: start.AddDate(0, 0, 1).Add(time.Hour), TimeZone: "UTC", RRule: "FREQ=DAILY;COUNT=2"}
+	if _, err := st.SplitSeries(ctx, series.ID, start.AddDate(0, 0, 1), next); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := st.DAVEvents(ctx, cal, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range objects {
+		if obj.UID == next.UID {
+			if string(obj.Data) != metadata {
+				t.Fatalf("split metadata: %q", obj.Data)
+			}
+			return
+		}
+	}
+	t.Fatalf("no DAV object for split UID %q", next.UID)
+}
+
+func TestDAVMetadataSurvivesCrossCalendarSeriesSplit(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	u := newTestUser(t, st, "ann@example.test")
+	sourceCal, err := st.DefaultCalendarID(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetCal, err := st.CreateCalendar(ctx, u.ID, CalendarInput{Name: "Other", Color: "#112233"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2030, 1, 7, 9, 0, 0, 0, time.UTC)
+	series := &CalendarEvent{UID: "series", Kind: KindEvent, Title: "Original", Start: start,
+		End: start.Add(time.Hour), TimeZone: "UTC", RRule: "FREQ=DAILY;COUNT=3"}
+	const metadata = "serialized DAV metadata"
+	if err := st.PutDAVEvent(ctx, sourceCal, "series.ics", 0, []*CalendarEvent{series}, []byte(metadata)); err != nil {
+		t.Fatal(err)
+	}
+	next := &CalendarEvent{CalendarID: targetCal.ID, Kind: KindEvent, Title: "Following", Start: start.AddDate(0, 0, 1),
+		End: start.AddDate(0, 0, 1).Add(time.Hour), TimeZone: "UTC", RRule: "FREQ=DAILY;COUNT=2"}
+	if _, err := st.SplitSeries(ctx, series.ID, start.AddDate(0, 0, 1), next); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := st.DAVEvents(ctx, targetCal.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range objects {
+		if obj.UID == next.UID {
+			if string(obj.Data) != metadata {
+				t.Fatalf("split metadata: %q", obj.Data)
+			}
+			return
+		}
+	}
+	t.Fatalf("no DAV object for split UID %q in target calendar", next.UID)
+}
+
 func TestDAVCardsAndContacts(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -129,6 +247,41 @@ func TestDAVCardsAndContacts(t *testing.T) {
 	cards, err := st.DAVCards(ctx, u.ID, 1)
 	if err != nil || len(cards) != 3 || !cards[2].Deleted {
 		t.Errorf("cards: %+v %v", cards, err)
+	}
+}
+
+func TestDAVCardMetadataLimit(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	u := newTestUser(t, st, "ann@example.test")
+	other := newTestUser(t, st, "other@example.test")
+	for _, name := range []string{"a", "b", "c"} {
+		if err := st.PutDAVCard(ctx, u.ID, name, name, 0, []byte("large body"), Contact{}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutDAVCard(ctx, other.ID, "other", "other", 0, []byte("private"), Contact{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.DAVCardMetadata(ctx, u.ID, 0, 2)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("metadata: %+v, %v", list, err)
+	}
+	for _, card := range list {
+		if !card.MetadataOnly || card.Data != nil {
+			t.Fatalf("body fetched: %+v", card)
+		}
+	}
+	next, err := st.DAVCardMetadata(ctx, u.ID, list[1].Rev, 2)
+	if err != nil || len(next) != 1 || next[0].Name != "c" {
+		t.Fatalf("next page: %+v, %v", next, err)
+	}
+	card, err := st.DAVCardMetadataByName(ctx, u.ID, "a")
+	if err != nil || !card.MetadataOnly || card.Data != nil {
+		t.Fatalf("single metadata: %+v, %v", card, err)
+	}
+	if _, err := st.DAVCardMetadataByName(ctx, u.ID, "other"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user's card: %v", err)
 	}
 }
 

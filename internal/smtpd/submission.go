@@ -14,6 +14,7 @@ import (
 	"github.com/charles2ke/TitoMail/internal/auth"
 	"github.com/charles2ke/TitoMail/internal/delivery"
 	"github.com/charles2ke/TitoMail/internal/email"
+	spamscore "github.com/charles2ke/TitoMail/internal/spam"
 	"github.com/charles2ke/TitoMail/internal/store"
 )
 
@@ -172,9 +173,10 @@ func (ss *subSession) Data(r io.Reader) error {
 		p.MessageID = email.NewMessageID(email.DomainOf(p.From[0].Address))
 		prepend = append(prepend, "Message-ID: <"+p.MessageID+">")
 	}
-	// Remove Bcc recipients and client-supplied authentication metadata.
+	// Remove Bcc recipients and client-supplied trust metadata.
 	final := rewriteHeader(raw, prepend, func(f headerField) bool {
-		return strings.EqualFold(f.name, "Bcc") || strings.EqualFold(f.name, "Authentication-Results")
+		return strings.EqualFold(f.name, "Bcc") || strings.EqualFold(f.name, "Authentication-Results") ||
+			strings.EqualFold(f.name, spamscore.HeaderName)
 	})
 	id, err := s.d.Submit(ctx, ss.user, ss.from, ss.rcpts, final, p)
 	if v := (*delivery.VirusError)(nil); errors.As(err, &v) {

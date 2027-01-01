@@ -31,6 +31,8 @@ type DAVObject struct {
 	// Data is the vCard a client stored, or for events what the client
 	// stored beyond the event. Nil if there is nothing.
 	Data []byte
+	// MetadataOnly indicates that Data was not fetched.
+	MetadataOnly bool
 }
 
 const (
@@ -85,6 +87,33 @@ func (s *Store) DAVEvent(ctx context.Context, calID int64, name string) (*DAVObj
 func (s *Store) DAVCards(ctx context.Context, userID, since int64) ([]*DAVObject, error) {
 	return queryDAV(ctx, s.db, `SELECT `+davCardCols+` FROM dav_cards WHERE user_id = ? AND rev > ?
 		AND (deleted = 0 OR ? > 0) ORDER BY rev, name`, userID, since, since)
+}
+
+// DAVCardMetadata returns card metadata without fetching stored vCard bodies.
+// A positive limit bounds the number of rows returned.
+func (s *Store) DAVCardMetadata(ctx context.Context, userID, since int64, limit int) ([]*DAVObject, error) {
+	query := `SELECT name, uid, rev, deleted, COALESCE(contact_id, 0), NULL FROM dav_cards WHERE user_id = ? AND rev > ?
+		AND (deleted = 0 OR ? > 0) ORDER BY rev, name`
+	args := []any{userID, since, since}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	list, err := queryDAV(ctx, s.db, query, args...)
+	for _, o := range list {
+		o.MetadataOnly = true
+	}
+	return list, err
+}
+
+// DAVCardMetadataByName returns one card without its stored vCard body.
+func (s *Store) DAVCardMetadataByName(ctx context.Context, userID int64, name string) (*DAVObject, error) {
+	o, err := oneDAV(ctx, s.db, `SELECT name, uid, rev, deleted, COALESCE(contact_id, 0), NULL
+		FROM dav_cards WHERE user_id = ? AND name = ? AND deleted = 0`, userID, name)
+	if o != nil {
+		o.MetadataOnly = true
+	}
+	return o, err
 }
 
 // DAVCard returns the card with the name.
@@ -189,6 +218,25 @@ func (s *Store) PutDAVEvent(ctx context.Context, calID int64, name string, rev i
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE dav_events SET extra = ? WHERE calendar_id = ? AND name = ?`, extra, calID, name); err != nil {
+			return err
+		}
+		return emitCalendarChange(ctx, tx, emit, calID)
+	})
+}
+
+// DeleteDAVEvent deletes an event object only if it still has revision rev.
+// The revision check and deletion share a transaction so a stale DAV request
+// cannot delete a newer event.
+func (s *Store) DeleteDAVEvent(ctx context.Context, calID int64, name string, rev int64) error {
+	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
+		cur, err := oneDAV(ctx, tx, davEventByID, calID, name)
+		if err != nil {
+			return err
+		}
+		if cur.Rev != rev {
+			return ErrPrecondition
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_events WHERE calendar_id = ? AND uid = ?`, calID, cur.UID); err != nil {
 			return err
 		}
 		return emitCalendarChange(ctx, tx, emit, calID)

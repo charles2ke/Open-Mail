@@ -3,6 +3,7 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -319,6 +320,27 @@ func TestCalendarMessageTrust(t *testing.T) {
 	deliver(reply("carol@other.test", ical.Accepted), true, false)
 	if g := series(t, st, rows[0].CalendarID, rows[0].UID)[0].Guest("carol@other.test"); g.Status != store.PartAccepted {
 		t.Errorf("carol's reply not applied: %s", g.Status)
+	}
+}
+
+func TestGeneratedIMIPRequiresSuccessfulVirusScan(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	alice := newUser(t, st, "alice@example.test")
+	scanner := &recordingVirusScanner{err: errors.New("scanner unavailable")}
+	d := New(st, Options{VirusScanner: scanner})
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	rows := meeting(t, st, alice, "Planning", start, "bob@example.test")
+
+	err := d.NotifyGuests(ctx, alice, nil, rows, time.Time{})
+	if !errors.Is(err, ErrVirusScan) {
+		t.Fatalf("NotifyGuests() error = %v, want ErrVirusScan", err)
+	}
+	if len(scanner.scans) != 1 || !bytes.Contains(scanner.scans[0], []byte("METHOD:REQUEST")) {
+		t.Fatalf("generated invitation was not scanned: %q", scanner.scans)
+	}
+	if q, err := st.ListQueue(ctx, alice.ID); err != nil || len(q) != 0 {
+		t.Fatalf("unscanned invitation queued entries %v, error %v", q, err)
 	}
 }
 

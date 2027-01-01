@@ -18,11 +18,12 @@ const (
 
 // Attendee is the organizer or an attendee of an event.
 type Attendee struct {
-	Email    string
-	Name     string
-	PartStat string
-	Role     string
-	RSVP     bool
+	Email         string
+	Name          string
+	PartStat      string
+	Role          string
+	ScheduleAgent string
+	RSVP          bool
 }
 
 // Event is a VEVENT. Timed events have Start and End in the location of
@@ -144,11 +145,12 @@ func parseAttendee(p *Prop) (Attendee, bool) {
 		return Attendee{}, false
 	}
 	a := Attendee{
-		Email:    addr,
-		Name:     strings.TrimSpace(p.Param("CN")),
-		PartStat: strings.ToUpper(strings.TrimSpace(p.Param("PARTSTAT"))),
-		Role:     strings.ToUpper(strings.TrimSpace(p.Param("ROLE"))),
-		RSVP:     strings.EqualFold(p.Param("RSVP"), "TRUE"),
+		Email:         addr,
+		Name:          strings.TrimSpace(p.Param("CN")),
+		PartStat:      strings.ToUpper(strings.TrimSpace(p.Param("PARTSTAT"))),
+		Role:          strings.ToUpper(strings.TrimSpace(p.Param("ROLE"))),
+		ScheduleAgent: strings.ToUpper(strings.TrimSpace(p.Param("SCHEDULE-AGENT"))),
+		RSVP:          strings.EqualFold(p.Param("RSVP"), "TRUE"),
 	}
 	if a.PartStat == "" {
 		a.PartStat = NeedsAction
@@ -343,6 +345,9 @@ func attendeeProp(name string, a Attendee, attendee bool) *Prop {
 			role = "REQ-PARTICIPANT"
 		}
 		p.SetParam("ROLE", role)
+		if a.ScheduleAgent != "" && !strings.EqualFold(a.ScheduleAgent, "SERVER") {
+			p.SetParam("SCHEDULE-AGENT", a.ScheduleAgent)
+		}
 		stat := a.PartStat
 		if stat == "" {
 			stat = NeedsAction

@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/charles2ke/TitoMail/internal/store"
+	"github.com/charles2ke/TitoMail/internal/totp"
 )
 
 // newTestAuth returns an Authenticator for a store with the user
@@ -98,5 +100,84 @@ func TestFailedLoginsOnAccountsAreAudited(t *testing.T) {
 		Action: "login.failed", Remote: "192.0.2.9", Source: store.SourceIMAP, Detail: "wrong password"}
 	if len(entries) != 1 || entries[0] != want {
 		t.Fatalf("audit log = %+v, want only %+v", entries, want)
+	}
+}
+
+func TestLoginSessionAndEnrollmentRace(t *testing.T) {
+	a := newTestAuth(t, 4)
+	ctx := context.Background()
+	u, err := a.st.UserByEmail(ctx, "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := a.st.BeginTwoFactor(ctx, u.ID, "setup-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var loginToken string
+	var loginErr error
+	var enableErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, _, loginToken, _, loginErr = a.st.LoginWebSession(ctx, u.Email, "correct horse", "",
+			"192.0.2.10", "race-test", store.SessionPolicy{Lifetime: time.Hour})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, enableErr = a.st.EnableTwoFactor(ctx, u.ID, code, "setup-session")
+	}()
+	close(start)
+	wg.Wait()
+	if enableErr != nil {
+		t.Fatalf("enable: %v", enableErr)
+	}
+	if loginErr != nil && !errors.Is(loginErr, store.ErrTwoFactorRequired) {
+		t.Fatalf("login: %v", loginErr)
+	}
+	if loginToken != "" {
+		_, err := a.st.SessionByToken(ctx, loginToken, store.SessionPolicy{Lifetime: time.Hour})
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("login session survived concurrent enrollment: token=%q err=%v", loginToken, err)
+		}
+	}
+}
+
+func TestEnrollmentConfirmationRateLimitedPerAccount(t *testing.T) {
+	a := newTestAuth(t, 4)
+	ctx := context.Background()
+	u, err := a.st.UserByEmail(ctx, "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := a.st.BeginTwoFactor(ctx, u.ID, "setup-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.Code(secret, totp.Step(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 10 {
+		_, err := a.EnableTwoFactor(ctx, u.ID, u.Email, "000000x", "setup-session")
+		if i < 9 && !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("wrong attempt %d: %v", i+1, err)
+		}
+		if i == 9 && !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("tenth wrong attempt: %v", err)
+		}
+	}
+	if _, err := a.EnableTwoFactor(ctx, u.ID, u.Email, code, "setup-session"); !errors.Is(err, ErrThrottled) {
+		t.Fatalf("valid code after account limit: %v", err)
 	}
 }

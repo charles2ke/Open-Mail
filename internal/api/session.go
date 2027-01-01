@@ -102,7 +102,8 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	u, recovery, err := a.auth.LoginWeb(r.Context(), a.clientAddr(r), req.Email, req.Password, req.Code)
+	u, recovery, token, csrf, err := a.auth.LoginWebSession(r.Context(), a.clientAddr(r), req.Email, req.Password,
+		req.Code, r.UserAgent(), a.sessions)
 	if errors.Is(err, auth.ErrTwoFactorRequired) || errors.Is(err, auth.ErrWrongCode) {
 		return writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "two_factor_required": true})
 	}
@@ -117,7 +118,13 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) error {
 		detail = "with a recovery code"
 	}
 	a.audit(r, u.Email, "login", "", detail)
-	return a.startSession(w, r, u)
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+		Secure: a.secureCookies(r), SameSite: http.SameSiteLaxMode, MaxAge: int(a.sessions.Lifetime.Seconds())})
+	info, err := a.sessionInfo(r.Context(), u, csrf)
+	if err != nil {
+		return err
+	}
+	return ok(w, info)
 }
 
 func (a *API) logout(w http.ResponseWriter, r *http.Request, c *reqCtx) error {

@@ -556,10 +556,11 @@ func (s *Store) CalendarByFeed(ctx context.Context, token string) (*Calendar, er
 
 // EventGuest is a guest of an event.
 type EventGuest struct {
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	Optional bool   `json:"optional"`
+	Email         string `json:"email"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	Optional      bool   `json:"optional"`
+	ScheduleAgent string `json:"-"`
 }
 
 // CalendarEvent is a stored event: a single event, a recurring series or
@@ -787,6 +788,10 @@ func (e *CalendarEvent) normalizePeople() error {
 		}
 		seen[g.Email] = true
 		g.Name = oneLine(g.Name, 200)
+		g.ScheduleAgent = strings.ToUpper(strings.TrimSpace(g.ScheduleAgent))
+		if g.ScheduleAgent == "" {
+			g.ScheduleAgent = "SERVER"
+		}
 		switch g.Status {
 		case PartAccepted, PartDeclined, PartTentative:
 		default:
@@ -927,7 +932,7 @@ func loadGuests(ctx context.Context, q queryer, events []*CalendarEvent) error {
 		ids = append(ids, e.ID)
 	}
 	for _, part := range chunk(ids, 500) {
-		rows, err := q.QueryContext(ctx, `SELECT event_id, email, name, status, optional FROM event_attendees
+		rows, err := q.QueryContext(ctx, `SELECT event_id, email, name, status, optional, schedule_agent FROM event_attendees
 			WHERE event_id IN (`+placeholders(len(part))+`) ORDER BY event_id, pos`, int64Args(part)...)
 		if err != nil {
 			return err
@@ -935,7 +940,7 @@ func loadGuests(ctx context.Context, q queryer, events []*CalendarEvent) error {
 		for rows.Next() {
 			var id int64
 			var g EventGuest
-			if err := rows.Scan(&id, &g.Email, &g.Name, &g.Status, &g.Optional); err != nil {
+			if err := rows.Scan(&id, &g.Email, &g.Name, &g.Status, &g.Optional, &g.ScheduleAgent); err != nil {
 				rows.Close()
 				return err
 			}
@@ -1062,8 +1067,9 @@ func updateEventRow(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 
 func insertGuests(ctx context.Context, tx *sql.Tx, e *CalendarEvent) error {
 	for i, g := range e.Guests {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO event_attendees(event_id, email, name, status, optional, pos) VALUES (?, ?, ?, ?, ?, ?)`,
-			e.ID, g.Email, g.Name, g.Status, boolInt(g.Optional), i); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO event_attendees(event_id, email, name, status, optional, pos, schedule_agent)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			e.ID, g.Email, g.Name, g.Status, boolInt(g.Optional), i, g.ScheduleAgent); err != nil {
 			return err
 		}
 	}
@@ -1297,6 +1303,17 @@ func (s *Store) SplitSeries(ctx context.Context, seriesID int64, instance time.T
 		if err != nil {
 			return err
 		}
+		var davExtra []byte
+		var hasDAVObject bool
+		if next != nil {
+			err := tx.QueryRowContext(ctx, `SELECT extra FROM dav_events WHERE calendar_id = ? AND uid = ? AND deleted = 0`,
+				e.CalendarID, e.UID).Scan(&davExtra)
+			if err == nil {
+				hasDAVObject = true
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		if e.RRule == "" || !e.RecurrenceID.IsZero() {
 			return invalid("the event does not repeat")
 		}
@@ -1324,6 +1341,12 @@ func (s *Store) SplitSeries(ctx context.Context, seriesID int64, instance time.T
 		if next != nil {
 			if err := insertEvent(ctx, tx, next); err != nil {
 				return err
+			}
+			if hasDAVObject {
+				if _, err := tx.ExecContext(ctx, `UPDATE dav_events SET extra = ? WHERE calendar_id = ? AND uid = ? AND deleted = 0`,
+					davExtra, next.CalendarID, next.UID); err != nil {
+					return err
+				}
 			}
 			calIDs = append(calIDs, next.CalendarID)
 		}

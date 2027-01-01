@@ -68,7 +68,7 @@ func (a *API) setupTwoFactor(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 	if err := a.confirmPassword(r, c, req.Password); err != nil {
 		return err
 	}
-	secret, err := a.st.BeginTwoFactor(r.Context(), c.user.ID)
+	secret, err := a.st.BeginTwoFactor(r.Context(), c.user.ID, c.token)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func (a *API) enableTwoFactor(w http.ResponseWriter, r *http.Request, c *reqCtx)
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	codes, err := a.st.EnableTwoFactor(r.Context(), c.user.ID, req.Code, c.token)
+	codes, err := a.auth.EnableTwoFactor(r.Context(), c.user.ID, c.user.Email, req.Code, c.token)
 	if err != nil {
 		return err
 	}

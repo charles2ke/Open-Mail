@@ -858,6 +858,7 @@ func applyReq(u *store.User, isOwn func(string) bool, req *eventReq, e *store.Ca
 		ng := store.EventGuest{Email: addr, Name: strings.TrimSpace(g.Name), Optional: g.Optional, Status: store.PartNeedsAction}
 		if old := e.Guest(addr); old != nil {
 			ng.Name = cmp.Or(ng.Name, old.Name)
+			ng.ScheduleAgent = old.ScheduleAgent
 			if !reset {
 				ng.Status = old.Status
 			}

@@ -65,9 +65,13 @@ func TestTwoFactorLogin(t *testing.T) {
 	if got := c.do("POST", "/api/account/2fa/setup", map[string]string{"password": "wrong"}, nil); got != 403 {
 		t.Fatalf("setup with a wrong password: %d", got)
 	}
-	c.must("POST", "/api/account/2fa/setup", map[string]string{"password": testPassword}, nil)
+	var setup struct{ Secret string }
+	c.must("POST", "/api/account/2fa/setup", map[string]string{"password": testPassword}, &setup)
 	if got := c.do("POST", "/api/account/2fa/enable", map[string]string{"code": "000000x"}, nil); got != 400 {
 		t.Fatalf("enable with a wrong code: %d", got)
+	}
+	if got := other.do("POST", "/api/account/2fa/enable", map[string]string{"code": code(t, setup.Secret, -1)}, nil); got != 400 {
+		t.Fatalf("another session enabled a pending setup: %d", got)
 	}
 	// An unconfirmed setup must not lock the user out.
 	e.login("alice@example.test")
@@ -136,6 +140,23 @@ func TestTwoFactorCodeGuessesAreLimited(t *testing.T) {
 	}
 	if _, _, err := e.api.auth.LoginWeb(ctx, "203.0.113.1", "alice@example.test", testPassword, code(t, secret, 0)); err == nil {
 		t.Fatal("guesses are not limited per account")
+	}
+}
+
+func TestTwoFactorEnrollmentConfirmationGuessesAreLimited(t *testing.T) {
+	e := newEnv(t, Options{})
+	e.user("alice@example.test", false)
+	c := e.login("alice@example.test")
+	c.must("POST", "/api/account/2fa/setup", map[string]string{"password": testPassword}, nil)
+
+	for i := range 10 {
+		got := c.do("POST", "/api/account/2fa/enable", map[string]string{"code": "000000x"}, nil)
+		if got != 400 {
+			t.Fatalf("wrong enrollment code %d: status %d", i+1, got)
+		}
+	}
+	if got := c.do("POST", "/api/account/2fa/enable", map[string]string{"code": "000000x"}, nil); got != 429 {
+		t.Fatalf("enrollment code account limit: status %d", got)
 	}
 }
 

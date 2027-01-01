@@ -87,6 +87,9 @@ func (d *Deliverer) Send(ctx context.Context, req SendRequest) (*SendResult, err
 	if err != nil {
 		return nil, err
 	}
+	if err := d.scanOutgoing(ctx, u.Email, wireRaw); err != nil {
+		return nil, err
+	}
 	sentBox, err := d.st.MailboxBySpecial(ctx, u.ID, store.SpecialSent)
 	if err != nil {
 		return nil, err

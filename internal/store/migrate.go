@@ -396,7 +396,17 @@ CREATE TABLE app_passwords (
 CREATE INDEX app_passwords_user ON app_passwords(user_id, hash);
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11}
+const schemaV12 = `
+-- Bind pending two-factor setups to the session that started them.
+ALTER TABLE two_factor ADD COLUMN setup_token TEXT NOT NULL DEFAULT '';
+`
+
+const schemaV13 = `
+-- Preserve each attendee's scheduling agent when calendar events are stored.
+ALTER TABLE event_attendees ADD COLUMN schedule_agent TEXT NOT NULL DEFAULT 'SERVER';
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

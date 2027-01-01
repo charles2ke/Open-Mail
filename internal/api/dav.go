@@ -119,7 +119,7 @@ func (a *API) serveDAV(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if !a.isHTTPS(r) && !a.opts.SecureCookies && !a.opts.AllowInsecureAuth {
+	if !a.isHTTPS(r) && !a.opts.AllowInsecureAuth {
 		http.Error(w, "Calendar and contacts sync needs HTTPS.", http.StatusForbidden)
 		return
 	}
@@ -270,7 +270,7 @@ func (d *davReq) item(ctx context.Context, coll *davRes, name string) (*davRes, 
 	if coll.kind == davKindCalendar {
 		obj, err = d.st.DAVEvent(ctx, coll.cal.ID, name)
 	} else {
-		obj, err = d.st.DAVCard(ctx, d.u.ID, name)
+		obj, err = d.st.DAVCardMetadataByName(ctx, d.u.ID, name)
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
@@ -287,13 +287,13 @@ func (coll *davRes) child(name string, obj *store.DAVObject) *davRes {
 }
 
 // objects returns the items of a collection changed after revision since.
-func (d *davReq) objects(ctx context.Context, coll *davRes, since int64) ([]*davRes, error) {
+func (d *davReq) objects(ctx context.Context, coll *davRes, since int64, limit int) ([]*davRes, error) {
 	var list []*store.DAVObject
 	var err error
 	if coll.kind == davKindCalendar {
 		list, err = d.st.DAVEvents(ctx, coll.cal.ID, since)
 	} else {
-		list, err = d.st.DAVCards(ctx, d.u.ID, since)
+		list, err = d.st.DAVCardMetadata(ctx, d.u.ID, since, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -330,7 +330,7 @@ func (d *davReq) children(ctx context.Context, res *davRes) ([]*davRes, error) {
 		}
 		paths = append(paths, res.href+"inbox/", res.href+"outbox/")
 	case davKindCalendar, davKindBook:
-		return d.objects(ctx, res, 0)
+		return d.objects(ctx, res, 0, 0)
 	}
 	var out []*davRes
 	for _, p := range paths {
@@ -591,6 +591,48 @@ func (d *davReq) multistatus(responses []string, tail string) error {
 	}
 	b.WriteString(tail + "</D:multistatus>\n")
 	_, _ = io.WriteString(d.w, b.String())
+	return nil
+}
+
+// cardMultistatus writes card bodies one at a time rather than retaining the
+// entire address book in memory. An error after headers aborts the response,
+// so clients cannot mistake a partial sync for a complete one.
+func (d *davReq) cardMultistatus(ctx context.Context, list []*davRes, props []xml.Name, extra []string, tail string) error {
+	started := false
+	for _, r := range list {
+		if r.kind == davKindCard && slices.Contains(props, xml.Name{Space: nsCard, Local: "address-data"}) {
+			if err := d.loadCards(ctx, []*davRes{r}); err != nil {
+				if started {
+					panic(http.ErrAbortHandler)
+				}
+				return err
+			}
+		}
+		response, err := d.respond(ctx, r, props, false)
+		r.data = nil
+		if err != nil {
+			if started {
+				panic(http.ErrAbortHandler)
+			}
+			return err
+		}
+		if !started {
+			d.w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			d.w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(d.w, xmlOpen("D:multistatus"))
+			started = true
+		}
+		_, _ = io.WriteString(d.w, response)
+	}
+	if !started {
+		d.w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		d.w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(d.w, xmlOpen("D:multistatus"))
+	}
+	for _, response := range extra {
+		_, _ = io.WriteString(d.w, response)
+	}
+	_, _ = io.WriteString(d.w, tail+"</D:multistatus>\n")
 	return nil
 }
 
@@ -896,6 +938,9 @@ func (d *davReq) propfind(ctx context.Context, res *davRes) error {
 		// allprop leaves out what resources do not have.
 		return d.allprop(ctx, list)
 	}
+	if res.kind == davKindBook && !namesOnly && slices.Contains(props, xml.Name{Space: nsCard, Local: "address-data"}) {
+		return d.cardMultistatus(ctx, list, props, nil, "")
+	}
 	out := make([]string, len(list))
 	for i, r := range list {
 		if out[i], err = d.respond(ctx, r, props, namesOnly); err != nil {
@@ -1079,6 +1124,9 @@ func (d *davReq) multiget(ctx context.Context, coll *davRes, req *xmlNode) error
 		list = append(list, r)
 	}
 	props, _ := wanted(req)
+	if coll.kind == davKindBook {
+		return d.cardMultistatus(ctx, list, props, missing, "")
+	}
 	out, err := d.respondAll(ctx, list, props)
 	if err != nil {
 		return err
@@ -1097,13 +1145,18 @@ func (d *davReq) syncCollection(ctx context.Context, coll *davRes, req *xmlNode)
 		}
 		since = n
 	}
-	list, err := d.objects(ctx, coll, since)
+	n, parseErr := strconv.Atoi(strings.TrimSpace(req.child(nsDAV, "limit").child(nsDAV, "nresults").content()))
+	limit := 0
+	if parseErr == nil && n > 0 && n < int(^uint(0)>>1) {
+		limit = n + 1
+	}
+	list, err := d.objects(ctx, coll, since, limit)
 	if err != nil {
 		return err
 	}
 	// Changes made since coll.rev was read are reported again next time.
 	token, truncated := coll.rev, false
-	if n, err := strconv.Atoi(strings.TrimSpace(req.child(nsDAV, "limit").child(nsDAV, "nresults").content())); err == nil && n > 0 && len(list) > n {
+	if parseErr == nil && n > 0 && len(list) > n {
 		list, truncated = list[:n], true
 		token = list[n-1].obj.Rev
 	}
@@ -1117,16 +1170,20 @@ func (d *davReq) syncCollection(ctx context.Context, coll *davRes, req *xmlNode)
 		}
 	}
 	props, _ := wanted(req)
+	if truncated {
+		gone = append(gone, "<D:response>"+davHref(coll.href)+davStatus(http.StatusInsufficientStorage)+
+			"<D:error><D:number-of-matches-within-limits/></D:error></D:response>")
+	}
+	tail := "<D:sync-token>" + davSyncToken + strconv.FormatInt(token, 10) + "</D:sync-token>"
+	if coll.kind == davKindBook {
+		return d.cardMultistatus(ctx, live, props, gone, tail)
+	}
 	out, err := d.respondAll(ctx, live, props)
 	if err != nil {
 		return err
 	}
 	out = append(out, gone...)
-	if truncated {
-		out = append(out, "<D:response>"+davHref(coll.href)+davStatus(http.StatusInsufficientStorage)+
-			"<D:error><D:number-of-matches-within-limits/></D:error></D:response>")
-	}
-	return d.multistatus(out, "<D:sync-token>"+davSyncToken+strconv.FormatInt(token, 10)+"</D:sync-token>")
+	return d.multistatus(out, tail)
 }
 
 func (n *xmlNode) content() string {
@@ -1138,22 +1195,34 @@ func (n *xmlNode) content() string {
 
 // query answers calendar-query and addressbook-query reports.
 func (d *davReq) query(ctx context.Context, coll *davRes, req *xmlNode) error {
-	list, err := d.objects(ctx, coll, 0)
+	n, parseErr := strconv.Atoi(strings.TrimSpace(req.child(nsCard, "limit").child(nsCard, "nresults").content()))
+	if parseErr != nil {
+		n = 0
+	}
+	limit := 0
+	filter := req.child(nsCard, "filter")
+	if coll.kind == davKindBook && (filter == nil || len(filter.children) == 0) && parseErr == nil && n > 0 {
+		limit = n
+	}
+	list, err := d.objects(ctx, coll, 0, limit)
 	if err != nil {
 		return err
 	}
 	if coll.kind == davKindCalendar {
 		list, err = d.filterEvents(ctx, coll, list, req.child(nsCal, "filter"))
 	} else {
-		list, err = d.filterCards(ctx, list, req.child(nsCard, "filter"))
+		list, err = d.filterCards(ctx, list, filter, n)
 	}
 	if err != nil {
 		return err
 	}
-	if n, err := strconv.Atoi(strings.TrimSpace(req.child(nsCard, "limit").child(nsCard, "nresults").content())); err == nil && n > 0 && len(list) > n {
+	if parseErr == nil && n > 0 && len(list) > n {
 		list = list[:n]
 	}
 	props, _ := wanted(req)
+	if coll.kind == davKindBook {
+		return d.cardMultistatus(ctx, list, props, nil, "")
+	}
 	out, err := d.respondAll(ctx, list, props)
 	if err != nil {
 		return err

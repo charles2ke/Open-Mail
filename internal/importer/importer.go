@@ -91,11 +91,11 @@ func Run(ctx context.Context, st *store.Store, user *store.User, opts Options) (
 	if im.opts.Log == nil {
 		im.opts.Log = func(string, ...any) {}
 	}
-	host, _, err := net.SplitHostPort(opts.Addr)
+	host, port, err := net.SplitHostPort(opts.Addr)
 	if err != nil {
 		return im.res, err
 	}
-	im.acct = strings.ToLower(opts.Username + " " + host)
+	im.acct = sourceAccount(opts.Username, host, port)
 	if im.c, err = connect(ctx, host, opts); err != nil {
 		return im.res, fmt.Errorf("connecting to %s: %w", opts.Addr, err)
 	}
@@ -106,6 +106,10 @@ func Run(ctx context.Context, st *store.Store, user *store.User, opts Options) (
 		err = ctx.Err()
 	}
 	return im.res, err
+}
+
+func sourceAccount(username, host, port string) string {
+	return username + " " + net.JoinHostPort(strings.ToLower(host), port)
 }
 
 // timeoutConn fails reads that take too long. It replaces the deadlines of
@@ -255,7 +259,7 @@ func plan(list []*imap.ListData, gmail bool) []folder {
 				f.special = special
 			}
 		}
-		if s := specialNames[strings.ToLower(f.target)]; f.special == "" && s != "" && !taken[s] {
+		if s := specialNames[strings.ToLower(f.target)]; !gmail && f.special == "" && s != "" && !taken[s] {
 			f.special = s
 		}
 		switch {

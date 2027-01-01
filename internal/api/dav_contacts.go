@@ -54,11 +54,12 @@ func cardData(o *store.DAVObject, c *store.Contact) []byte {
 	if c == nil {
 		return card.Encode()
 	}
-	was, addrs := contactOf(card)
+	was, _ := contactOf(card)
 	if name := strings.TrimSpace(c.Name); name != was.Name {
 		card.SetName(name)
 	}
-	if !slices.Contains(addrs, c.Email) {
+	emails := card.Person().Emails
+	if len(emails) == 0 || !strings.EqualFold(emails[0], strings.TrimSpace(c.Email)) {
 		card.SetEmail(c.Email)
 	}
 	if v := strings.TrimSpace(c.Phone); v != was.Phone {
@@ -90,7 +91,17 @@ func (d *davReq) loadCards(ctx context.Context, list []*davRes) error {
 		return err
 	}
 	for _, r := range list {
-		r.data = cardData(r.obj, contacts[r.obj.ContactID])
+		obj := r.obj
+		if obj.MetadataOnly {
+			obj, err = d.st.DAVCard(ctx, d.u.ID, r.name)
+			if err != nil {
+				return err
+			}
+			if obj.Rev != r.obj.Rev {
+				return store.ErrPrecondition
+			}
+		}
+		r.data = cardData(obj, contacts[obj.ContactID])
 	}
 	return nil
 }
@@ -138,16 +149,17 @@ func checkDAVName(name string) error {
 	return nil
 }
 
-func (d *davReq) filterCards(ctx context.Context, list []*davRes, filter *xmlNode) ([]*davRes, error) {
+func (d *davReq) filterCards(ctx context.Context, list []*davRes, filter *xmlNode, limit int) ([]*davRes, error) {
 	if filter == nil || len(filter.children) == 0 {
 		return list, nil
 	}
-	if err := d.load(ctx, list); err != nil {
-		return nil, err
-	}
 	var out []*davRes
 	for _, r := range list {
+		if err := d.loadCards(ctx, []*davRes{r}); err != nil {
+			return nil, err
+		}
 		card, err := ical.ParseVCard(r.data)
+		r.data = nil
 		if err != nil {
 			continue
 		}
@@ -164,6 +176,9 @@ func (d *davReq) filterCards(ctx context.Context, list []*davRes, filter *xmlNod
 		}
 		if all || (any && filter.attr("test") != "allof") {
 			out = append(out, r)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
 		}
 	}
 	return out, nil

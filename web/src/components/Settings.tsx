@@ -1342,21 +1342,21 @@ function AppsTab() {
         Use TitoMail in Thunderbird, Apple Mail, Outlook, or the mail app on your phone. Many apps set themselves up automatically
         when you enter just your email address and password.
       </p>
+      <Row title="Username">
+        <code>{user.email}</code> <CopyButton text={user.email} />
+      </Row>
+      <Row title="Password">
+        {user.two_factor
+          ? "An app password. Two-factor authentication is on, so your TitoMail password doesn't work in apps."
+          : "An app password, or your TitoMail password (“normal password”)"}
+      </Row>
+      <AppPasswordsSection />
       {servers.length === 0 ? (
         <EmptyState title="Mail apps aren't available">
           <p>This server doesn't offer IMAP or SMTP submission. Ask your administrator.</p>
         </EmptyState>
       ) : (
         <>
-          <Row title="Username">
-            <code>{user.email}</code> <CopyButton text={user.email} />
-          </Row>
-          <Row title="Password">
-            {user.two_factor
-              ? "An app password. Two-factor authentication is on, so your TitoMail password doesn't work in apps."
-              : "An app password, or your TitoMail password (“normal password”)"}
-          </Row>
-          <AppPasswordsSection />
           {section("imap", "Incoming mail (IMAP)")}
           {section("smtp", "Outgoing mail (SMTP)")}
           {servers.some((s) => s.socket === "plain") && (

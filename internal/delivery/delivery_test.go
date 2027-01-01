@@ -95,6 +95,24 @@ func msg(from, to, subject, extra, body string) []byte {
 		"Content-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n", from, to, subject, time.Now().UnixNano(), extra, body))
 }
 
+type recordingVirusScanner struct {
+	scans  [][]byte
+	detect string
+	err    error
+	errOn  int
+}
+
+func (s *recordingVirusScanner) Scan(_ context.Context, raw []byte) (string, error) {
+	s.scans = append(s.scans, bytes.Clone(raw))
+	if s.err != nil && (s.errOn == 0 || s.errOn == len(s.scans)) {
+		return "", s.err
+	}
+	if s.detect != "" && bytes.Contains(raw, []byte(s.detect)) {
+		return "test malware", nil
+	}
+	return "", nil
+}
+
 func mailboxOf(t *testing.T, st *store.Store, u *store.User, m *store.Message) string {
 	t.Helper()
 	mb, err := st.GetMailbox(context.Background(), u.ID, m.MailboxID)
@@ -296,6 +314,113 @@ func startFakeMXWithTLS(t *testing.T, cfg *tls.Config) (*fakeMX, int) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	return mx, ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestSendScansSecurePlaintextAndWireBeforePersistence(t *testing.T) {
+	for _, detect := range []string{"private plaintext marker", "notification wire marker"} {
+		t.Run(detect, func(t *testing.T) {
+			ctx := context.Background()
+			st := newStore(t)
+			alice := newUser(t, st, "alice@example.test")
+			scanner := &recordingVirusScanner{detect: detect}
+			d := New(st, Options{VirusScanner: scanner})
+			plain := &email.Outgoing{From: alice.Address(), To: []email.Address{{Address: "bob@example.test"}},
+				Subject: "Secure", Text: "private plaintext marker"}
+			wire := &email.Outgoing{From: alice.Address(), To: []email.Address{{Address: "bob@example.test"}},
+				Subject: "Secure", Text: "notification wire marker"}
+
+			_, err := d.Send(ctx, SendRequest{User: alice, Message: plain, Wire: wire, Secure: true,
+				SecureMessage: &store.SecureMessage{ID: "secure-test", UserID: alice.ID, ExpiresAt: time.Now().Add(time.Hour)}})
+			var virusErr *VirusError
+			if !errors.As(err, &virusErr) {
+				t.Fatalf("Send() error = %v, want VirusError", err)
+			}
+			if detect == "private plaintext marker" && len(scanner.scans) != 1 {
+				t.Fatalf("scanned %d messages after plaintext was rejected, want 1", len(scanner.scans))
+			}
+			if detect == "notification wire marker" && (len(scanner.scans) != 2 || !bytes.Contains(scanner.scans[1], []byte(detect))) {
+				t.Fatalf("wire notification was not scanned after the plaintext: %q", scanner.scans)
+			}
+			sent, err := st.MailboxBySpecial(ctx, alice.ID, store.SpecialSent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages, err := st.AllMessagesInMailbox(ctx, sent.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(messages) != 0 {
+				t.Fatalf("rejected secure send stored %d Sent copies", len(messages))
+			}
+			if q, err := st.ListQueue(ctx, alice.ID); err != nil || len(q) != 0 {
+				t.Fatalf("rejected secure send queued entries %v, error %v", q, err)
+			}
+			if _, err := st.GetSecureMessage(ctx, "secure-test"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("rejected secure send stored secure payload: %v", err)
+			}
+		})
+	}
+}
+
+func TestSendScansExactNormalWireAndPropagatesWireScanError(t *testing.T) {
+	for _, failOnWire := range []bool{false, true} {
+		name := "clean"
+		scanErr := error(nil)
+		if failOnWire {
+			name = "scanner unavailable"
+			scanErr = errors.New("scanner unavailable")
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newStore(t)
+			alice := newUser(t, st, "alice@example.test")
+			scanner := &recordingVirusScanner{err: scanErr}
+			if failOnWire {
+				scanner.errOn = 2
+			}
+			d := New(st, Options{VirusScanner: scanner})
+			out := &email.Outgoing{From: alice.Address(), To: []email.Address{{Address: "bob@example.test"}},
+				Subject: "Normal send", Text: "wire payload marker"}
+
+			result, err := d.Send(ctx, SendRequest{User: alice, Message: out})
+			if failOnWire {
+				if !errors.Is(err, ErrVirusScan) {
+					t.Fatalf("Send() error = %v, want ErrVirusScan", err)
+				}
+				if len(scanner.scans) != 2 || !bytes.Contains(scanner.scans[1], []byte("wire payload marker")) {
+					t.Fatalf("normal wire payload was not scanned: %q", scanner.scans)
+				}
+				sent, err := st.MailboxBySpecial(ctx, alice.ID, store.SpecialSent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				messages, err := st.AllMessagesInMailbox(ctx, sent.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(messages) != 0 {
+					t.Fatalf("failed wire scan stored %d Sent copies", len(messages))
+				}
+				if q, err := st.ListQueue(ctx, alice.ID); err != nil || len(q) != 0 {
+					t.Fatalf("failed wire scan queued entries %v, error %v", q, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(scanner.scans) != 2 {
+				t.Fatalf("scanned %d messages, want Sent and wire messages", len(scanner.scans))
+			}
+			queued, err := st.GetQueueEntry(ctx, result.QueueID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(scanner.scans[1], queued.Data) {
+				t.Fatal("second scan did not receive the exact queued wire bytes")
+			}
+		})
+	}
 }
 
 func TestSendLocalRemoteBounceAndRetry(t *testing.T) {
