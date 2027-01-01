@@ -225,6 +225,72 @@ func TestVacationReply(t *testing.T) {
 	}
 }
 
+func TestAutoReplyVirusScan(t *testing.T) {
+	for _, kind := range []string{"vacation", "out of office"} {
+		for _, tc := range []struct {
+			name      string
+			detect    string
+			scanErr   error
+			failOpen  bool
+			wantError bool
+			wantQueue int
+		}{
+			{"clean", "", nil, false, false, 1},
+			{"malware", "malware-marker", nil, false, true, 0},
+			{"scanner unavailable", "", errors.New("scanner unavailable"), false, true, 0},
+			{"fail open", "", errors.New("scanner unavailable"), true, false, 1},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				st := newStore(t)
+				u := newUser(t, st, "alice@example.test")
+				scanner := &recordingVirusScanner{detect: tc.detect, err: tc.scanErr}
+				d := New(st, Options{VirusScanner: scanner, VirusFailOpen: tc.failOpen})
+				if kind == "vacation" {
+					settings := u.Settings
+					settings.Vacation = store.Vacation{Enabled: true, Body: "malware-marker"}
+					if _, err := st.UpdateSettings(ctx, u.ID, settings); err != nil {
+						t.Fatal(err)
+					}
+					u, _ = st.GetUser(ctx, u.ID)
+				} else {
+					calID, err := st.DefaultCalendarID(ctx, u.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					now := time.Now()
+					oof := &store.CalendarEvent{CalendarID: calID, Kind: store.KindOutOfOffice, Title: "Away",
+						Start: now.Add(-time.Hour), End: now.Add(time.Hour), OOFReply: true, OOFMessage: "malware-marker"}
+					if err := st.CreateCalendarEvent(ctx, oof); err != nil {
+						t.Fatal(err)
+					}
+				}
+				in := email.Parse(msg("bob@other.test", u.Email, "Question", "", "hello"))
+				err := d.maybeVacationReply(ctx, u, in, "bob@other.test")
+				if (err != nil) != tc.wantError {
+					t.Fatalf("reply error: %v", err)
+				}
+				q := queued(t, st, u)
+				if len(q) != tc.wantQueue || len(scanner.scans) != 1 {
+					t.Fatalf("queue=%d scans=%d", len(q), len(scanner.scans))
+				}
+				if len(q) == 1 && !bytes.Equal(q[0].Data, scanner.scans[0]) {
+					t.Fatal("queued message differs from scanned message")
+				}
+				if tc.wantError {
+					scanner.detect, scanner.err = "", nil
+					if err := d.maybeVacationReply(ctx, u, in, "bob@other.test"); err != nil {
+						t.Fatal(err)
+					}
+					if q := queued(t, st, u); len(q) != 1 {
+						t.Fatalf("failed scan claimed reply interval: %d queued", len(q))
+					}
+				}
+			})
+		}
+	}
+}
+
 // fakeMX is an SMTP server that records received messages.
 type fakeMX struct {
 	mu       sync.Mutex

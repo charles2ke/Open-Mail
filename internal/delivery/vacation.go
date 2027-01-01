@@ -92,10 +92,6 @@ func (d *Deliverer) maybeVacationReply(ctx context.Context, u *store.User, p *em
 	case subject == "":
 		subject = "Re: " + p.Subject
 	}
-	ok, err := d.st.ClaimVacationReply(ctx, u.ID, mailFrom, VacationInterval)
-	if err != nil || !ok {
-		return err
-	}
 	if strings.TrimSpace(body) == "" {
 		body = "I am currently away and will reply when I return."
 	}
@@ -113,6 +109,13 @@ func (d *Deliverer) maybeVacationReply(ctx context.Context, u *store.User, p *em
 	}
 	raw, err := out.Build(false)
 	if err != nil {
+		return err
+	}
+	if err := d.scanOutgoing(ctx, u.Email, raw); err != nil {
+		return err
+	}
+	ok, err := d.st.ClaimVacationReply(ctx, u.ID, mailFrom, VacationInterval)
+	if err != nil || !ok {
 		return err
 	}
 	// RFC 3834 recommends a null return path for auto-replies so they can

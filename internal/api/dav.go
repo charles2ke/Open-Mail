@@ -520,7 +520,7 @@ func (d *davReq) saved(res *davRes) error {
 type xmlNode struct {
 	name     xml.Name
 	attrs    []xml.Attr
-	text     string
+	text     strings.Builder
 	children []*xmlNode
 }
 
@@ -579,7 +579,7 @@ func (d *davReq) readXML() (*xmlNode, error) {
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			if len(stack) > 0 {
-				stack[len(stack)-1].text += string(t)
+				stack[len(stack)-1].text.Write(t)
 			}
 		}
 	}
@@ -1036,7 +1036,7 @@ func (d *davReq) proppatch(ctx context.Context, res *davRes) error {
 			continue
 		}
 		for _, p := range prop.children {
-			v := strings.TrimSpace(p.text)
+			v := strings.TrimSpace(p.text.String())
 			set := op.name.Local == "set"
 			switch {
 			case set && owner && p.name == (xml.Name{Space: nsDAV, Local: "displayname"}):
@@ -1118,7 +1118,7 @@ func (d *davReq) multiget(ctx context.Context, coll *davRes, req *xmlNode) error
 	var hrefs []string
 	for _, c := range req.children {
 		if c.name == (xml.Name{Space: nsDAV, Local: "href"}) {
-			hrefs = append(hrefs, strings.TrimSpace(c.text))
+			hrefs = append(hrefs, strings.TrimSpace(c.text.String()))
 		}
 	}
 	if len(hrefs) > maxDAVHrefs {
@@ -1152,8 +1152,8 @@ func (d *davReq) multiget(ctx context.Context, coll *davRes, req *xmlNode) error
 // syncCollection reports what changed since a sync token (RFC 6578).
 func (d *davReq) syncCollection(ctx context.Context, coll *davRes, req *xmlNode) error {
 	since := int64(0)
-	if t := req.child(nsDAV, "sync-token"); t != nil && strings.TrimSpace(t.text) != "" {
-		v, ok := strings.CutPrefix(strings.TrimSpace(t.text), davSyncToken)
+	if t := req.child(nsDAV, "sync-token"); t != nil && strings.TrimSpace(t.text.String()) != "" {
+		v, ok := strings.CutPrefix(strings.TrimSpace(t.text.String()), davSyncToken)
 		n, err := strconv.ParseInt(v, 10, 64)
 		if !ok || err != nil || n < 1 || n > coll.rev {
 			return davFail(http.StatusForbidden, "<D:valid-sync-token/>", "unknown sync token")
@@ -1197,7 +1197,7 @@ func (n *xmlNode) content() string {
 	if n == nil {
 		return ""
 	}
-	return n.text
+	return n.text.String()
 }
 
 // query answers calendar-query and addressbook-query reports.
@@ -1239,7 +1239,7 @@ func (d *davReq) query(ctx context.Context, coll *davRes, req *xmlNode) error {
 
 // textMatch applies a text-match element to the values of a property.
 func textMatch(m *xmlNode, values []string) bool {
-	want := strings.ToLower(m.text)
+	want := strings.ToLower(m.text.String())
 	found := slices.ContainsFunc(values, func(v string) bool {
 		v = strings.ToLower(v)
 		switch m.attr("match-type") {
