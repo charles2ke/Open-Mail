@@ -527,12 +527,16 @@ func TestDAVInvitationAcceptanceHonorsOrganizerAgent(t *testing.T) {
 	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
 	request := &ical.Calendar{Method: delivery.MethodRequest, Events: []*ical.Event{{
 		UID: "client-organizer-invite", Summary: "Planning", Start: start, End: start.Add(time.Hour), Zone: "UTC",
-		Organizer: &ical.Attendee{Email: "alice@example.test", ScheduleAgent: "CLIENT"},
+		Organizer: &ical.Attendee{Email: "alice@example.test"},
 		Attendees: []ical.Attendee{{Email: bob.Email, PartStat: ical.NeedsAction, ScheduleAgent: "SERVER"}},
 	}}}
 	row, err := e.d.ApplyRequest(ctx, bob, "alice@example.test", request, true)
 	if err != nil || row == nil {
 		t.Fatalf("adding invitation: %+v, %v", row, err)
+	}
+	row.OrganizerScheduleAgent = "CLIENT"
+	if err := e.st.UpdateCalendarEvent(ctx, row); err != nil {
+		t.Fatal(err)
 	}
 	objects, err := e.st.DAVEvents(ctx, calID, 0)
 	if err != nil || len(objects) != 1 || objects[0].UID != row.UID {
@@ -574,12 +578,16 @@ func TestDAVInvitationAcceptanceUpdatesOrganizerAgent(t *testing.T) {
 			start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
 			request := &ical.Calendar{Method: delivery.MethodRequest, Events: []*ical.Event{{
 				UID: "agent-change", Start: start, End: start.Add(time.Hour), Zone: "UTC",
-				Organizer: &ical.Attendee{Email: "alice@example.test", ScheduleAgent: tc.oldAgent},
+				Organizer: &ical.Attendee{Email: "alice@example.test"},
 				Attendees: []ical.Attendee{{Email: bob.Email, PartStat: ical.NeedsAction}},
 			}}}
 			row, err := e.d.ApplyRequest(ctx, bob, "alice@example.test", request, true)
 			if err != nil || row == nil {
 				t.Fatalf("adding invitation: %+v, %v", row, err)
+			}
+			row.OrganizerScheduleAgent = tc.oldAgent
+			if err := e.st.UpdateCalendarEvent(ctx, row); err != nil {
+				t.Fatal(err)
 			}
 			objects, err := e.st.DAVEvents(ctx, calID, 0)
 			if err != nil || len(objects) != 1 {

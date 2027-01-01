@@ -171,6 +171,15 @@ func (d *davReq) readEvent() ([]*ical.Event, error) {
 	if err != nil {
 		return nil, err
 	}
+	root, err := ical.Parse(data)
+	if err != nil {
+		return nil, badCalendarData("this is not an iCalendar object")
+	}
+	for _, component := range root.Children {
+		if component.Name != "VEVENT" && component.Name != "VTIMEZONE" {
+			return nil, davFail(http.StatusForbidden, "<C:supported-calendar-component/>", "calendars hold only events")
+		}
+	}
 	cal, err := ical.ParseCalendar(data, d.u.Settings.Calendar.Location())
 	if err != nil {
 		return nil, badCalendarData("this is not an iCalendar object")

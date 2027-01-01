@@ -349,6 +349,74 @@ END:VCALENDAR`), "If-None-Match", "*")
 	c.want(403, "DELETE", cal, "")
 }
 
+func TestDAVRejectsUnsupportedCalendarComponents(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	ann := e.user("ann@example.test", false)
+	c := e.dav(ann)
+	_, cal := c.calendar(ann)
+	path := cal + "existing.ics"
+
+	// VTIMEZONE is a top-level helper, while VALARM is nested in VEVENT.
+	c.want(201, "PUT", path, crlf(`BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VTIMEZONE
+TZID:Europe/Paris
+BEGIN:STANDARD
+DTSTART:19701025T030000
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:existing
+DTSTART;TZID=Europe/Paris:20300107T090000
+SUMMARY:Original
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:Reminder
+TRIGGER:-PT10M
+END:VALARM
+END:VEVENT
+END:VCALENDAR`))
+	original := c.want(200, "GET", path, "")
+	contains(t, original, "SUMMARY:Original", "BEGIN:VALARM", "TRIGGER:-PT10M")
+	etag := c.etag(path)
+	_, _, token := c.sync(cal, "")
+
+	for _, name := range []string{"VTODO", "VJOURNAL", "VFREEBUSY", "X-OTHER"} {
+		t.Run(name, func(t *testing.T) {
+			component := "BEGIN:" + name + "\nUID:other\nEND:" + name + "\n"
+			event := "BEGIN:VEVENT\nUID:existing\nDTSTART:20300107T090000Z\nSUMMARY:Modified\nEND:VEVENT\n"
+			for _, tc := range []struct {
+				name, path, body string
+				headers          []string
+			}{
+				{"create", cal + name + ".ics", component + strings.Replace(event, "UID:existing", "UID:new-"+name, 1), []string{"If-None-Match", "*"}},
+				{"replace", path, event + component, []string{"If-Match", etag}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					body := crlf("BEGIN:VCALENDAR\nVERSION:2.0\n" + tc.body + "END:VCALENDAR\n")
+					out := c.want(403, "PUT", tc.path, body, tc.headers...)
+					contains(t, out, "<C:supported-calendar-component/>")
+					if tc.name == "create" {
+						c.want(404, "GET", tc.path, "")
+					}
+					if got := c.want(200, "GET", path, ""); got != original {
+						t.Errorf("existing resource changed:\n%s\nbecame:\n%s", original, got)
+					}
+					if got := c.etag(path); got != etag {
+						t.Errorf("ETag changed: %q, want %q", got, etag)
+					}
+					changed, gone, next := c.sync(cal, token)
+					if len(changed) != 0 || len(gone) != 0 || next != token {
+						t.Errorf("rejected PUT changed sync state: %v %v %q", changed, gone, next)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestDAVSharedCalendars(t *testing.T) {
 	e := newEnv(t, Options{AllowInsecureAuth: true})
 	ann, bob := e.user("ann@example.test", false), e.user("bob@example.test", false)

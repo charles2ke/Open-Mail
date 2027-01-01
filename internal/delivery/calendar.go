@@ -579,6 +579,22 @@ func (d *Deliverer) ApplyRequest(ctx context.Context, u *store.User, from string
 	for _, ev := range evs {
 		row := FromICal(ev)
 		row.InvitedAs = invitedAs
+		row.OrganizerScheduleAgent = ""
+		for i := range row.Guests {
+			row.Guests[i].ScheduleAgent = ""
+		}
+		policy := old[ridKey(row.RecurrenceID)]
+		if policy == nil && !row.RecurrenceID.IsZero() {
+			policy = old[0]
+		}
+		if policy != nil {
+			row.OrganizerScheduleAgent = policy.OrganizerScheduleAgent
+			for i := range row.Guests {
+				if g := policy.Guest(row.Guests[i].Email); g != nil {
+					row.Guests[i].ScheduleAgent = g.ScheduleAgent
+				}
+			}
+		}
 		if row.Guest(invitedAs) == nil {
 			if !forwarded {
 				skipped = append(skipped, row)

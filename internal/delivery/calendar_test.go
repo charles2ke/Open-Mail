@@ -531,6 +531,68 @@ func TestSendReplyHonorsOrganizerScheduleAgent(t *testing.T) {
 	}
 }
 
+func TestApplyRequestIgnoresRemoteSchedulingAgents(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	bob := newUser(t, st, "bob@example.test")
+	d := New(st, Options{})
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	ev := icalEvent("remote-agents", "alice@example.test", 0, start, bob.Email)
+	ev.Organizer.ScheduleAgent = "CLIENT"
+	ev.Attendees[0].ScheduleAgent = "NONE"
+	cal := &ical.Calendar{Method: MethodRequest, Events: []*ical.Event{ev}}
+	row, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false)
+	if err != nil || row == nil {
+		t.Fatalf("new invitation: %+v, %v", row, err)
+	}
+	if row.OrganizerScheduleAgent != "" || (row.Guest(bob.Email).ScheduleAgent != "" && row.Guest(bob.Email).ScheduleAgent != "SERVER") {
+		t.Fatalf("remote policy persisted: %+v", row)
+	}
+	if err := d.SendReply(ctx, bob, row, store.PartAccepted, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if q := queued(t, st, bob); len(q) != 1 {
+		t.Fatalf("reply suppressed: %+v", q)
+	}
+	row.OrganizerScheduleAgent = "NONE"
+	row.Guest(bob.Email).ScheduleAgent = "CLIENT"
+	if err := st.UpdateCalendarEvent(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	ev.Sequence++
+	ev.Organizer.ScheduleAgent = "SERVER"
+	ev.Attendees[0].ScheduleAgent = "SERVER"
+	row, err = d.ApplyRequest(ctx, bob, "alice@example.test", cal, false)
+	if err != nil || row == nil || row.OrganizerScheduleAgent != "NONE" || row.Guest(bob.Email).ScheduleAgent != "CLIENT" {
+		t.Fatalf("local policy not preserved: %+v, %v", row, err)
+	}
+	ev.RRule = "FREQ=WEEKLY"
+	override := *ev
+	override.RecurrenceID = start.AddDate(0, 0, 7)
+	override.Start, override.End = override.RecurrenceID, override.RecurrenceID.Add(time.Hour)
+	override.RRule = ""
+	cal.Events = append(cal.Events, &override)
+	if _, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false); err != nil {
+		t.Fatal(err)
+	}
+	rows := series(t, st, row.CalendarID, row.UID)
+	if len(rows) != 2 || rows[1].OrganizerScheduleAgent != "NONE" || rows[1].Guest(bob.Email).ScheduleAgent != "CLIENT" {
+		t.Fatalf("new override did not inherit local policy: %+v", rows)
+	}
+	rows[1].OrganizerScheduleAgent = "CLIENT"
+	rows[1].Guest(bob.Email).ScheduleAgent = "NONE"
+	if err := st.UpdateCalendarEvent(ctx, rows[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ApplyRequest(ctx, bob, "alice@example.test", cal, false); err != nil {
+		t.Fatal(err)
+	}
+	rows = series(t, st, row.CalendarID, row.UID)
+	if len(rows) != 2 || rows[1].OrganizerScheduleAgent != "CLIENT" || rows[1].Guest(bob.Email).ScheduleAgent != "NONE" {
+		t.Fatalf("override policy not preserved: %+v", rows)
+	}
+}
+
 func TestInvitationAutoAddPolicy(t *testing.T) {
 	ctx := context.Background()
 	st := newStore(t)
