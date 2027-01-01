@@ -385,6 +385,86 @@ func TestNotifyGuestsUsesAttendeeScheduleAgent(t *testing.T) {
 	}
 }
 
+func TestInvitationCopiesExcludeClientManagedOverrides(t *testing.T) {
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	clientRID, noneRID, serverRID := start.AddDate(0, 0, 7), start.AddDate(0, 0, 14), start.AddDate(0, 0, 21)
+	master := &store.CalendarEvent{Start: start, End: start.Add(time.Hour), RRule: "FREQ=WEEKLY",
+		ExDates: []time.Time{clientRID}, Guests: []store.EventGuest{{Email: "bob@example.test"}}}
+	override := func(rid time.Time, agent string) *store.CalendarEvent {
+		return &store.CalendarEvent{Start: rid, End: rid.Add(time.Hour), RecurrenceID: rid,
+			Guests: []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: agent}}}
+	}
+	rows := []*store.CalendarEvent{master, override(clientRID, "CLIENT"), override(noneRID, "NONE"), override(serverRID, "server")}
+	evs := invitationCopies(rows, "bob@example.test")
+	if len(evs) != 2 || !evs[1].RecurrenceID.Equal(serverRID) {
+		t.Fatalf("server-managed events: %+v", evs)
+	}
+	if len(evs[0].ExDates) != 2 || !slices.ContainsFunc(evs[0].ExDates, clientRID.Equal) ||
+		!slices.ContainsFunc(evs[0].ExDates, noneRID.Equal) || len(master.ExDates) != 1 {
+		t.Fatalf("recipient exclusions: %v; stored exclusions: %v", evs[0].ExDates, master.ExDates)
+	}
+	master.Guests[0].ScheduleAgent = "CLIENT"
+	evs = invitationCopies(rows, "bob@example.test")
+	if len(evs) != 1 || !evs[0].RecurrenceID.Equal(serverRID) {
+		t.Fatalf("client-managed master: %+v", evs)
+	}
+}
+
+func TestNotifyGuestsCancelInstanceUsesOverrideAgents(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		override    bool
+		recipients  []string
+		wantSummary string
+	}{
+		{"master", false, []string{"carol@example.test", "dave@example.test"}, "Master"},
+		{"override", true, []string{"bob@example.test"}, "Moved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newStore(t)
+			alice := newUser(t, st, "alice@example.test")
+			d := New(st, Options{})
+			start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+			rid := start.AddDate(0, 0, 7)
+			master := &store.CalendarEvent{UID: "mixed", Title: "Master", Start: start, End: start.Add(time.Hour),
+				RRule: "FREQ=WEEKLY", Organizer: alice.Email, Sequence: 2,
+				Guests: []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: "CLIENT"},
+					{Email: "carol@example.test", ScheduleAgent: "SERVER"}, {Email: "dave@example.test"}}}
+			before := []*store.CalendarEvent{master}
+			if tc.override {
+				moved := *master
+				moved.RecurrenceID, moved.RRule, moved.Title = rid, "", "Moved"
+				moved.Start, moved.End = rid.Add(time.Hour), rid.Add(2*time.Hour)
+				moved.Guests = []store.EventGuest{{Email: "bob@example.test", ScheduleAgent: "SERVER"},
+					{Email: "carol@example.test", ScheduleAgent: "NONE"}}
+				before = append(before, &moved)
+			}
+			if err := d.NotifyGuests(ctx, alice, before, []*store.CalendarEvent{master}, rid); err != nil {
+				t.Fatal(err)
+			}
+			q := queued(t, st, alice)
+			var recipients []string
+			for _, entry := range q {
+				recipients = append(recipients, entry.Rcpts[0].Rcpt)
+				data := CalendarPart(entry.Data, email.Parse(entry.Data))
+				cal, err := ical.ParseCalendar(data, time.UTC)
+				if err != nil || len(cal.Events) != 1 {
+					t.Fatalf("calendar: %+v, %v", cal, err)
+				}
+				ev := cal.Events[0]
+				if ev.Summary != tc.wantSummary || !ev.RecurrenceID.Equal(rid) || ev.Status != "CANCELLED" {
+					t.Errorf("cancellation event: %+v", ev)
+				}
+			}
+			slices.Sort(recipients)
+			if !slices.Equal(recipients, tc.recipients) {
+				t.Fatalf("recipients: %v, want %v", recipients, tc.recipients)
+			}
+		})
+	}
+}
+
 func TestNotifyGuestsKeepsRecipientSpecificTransitions(t *testing.T) {
 	ctx := context.Background()
 	st := newStore(t)

@@ -257,6 +257,33 @@ func rowsWith(rows []*store.CalendarEvent, addr string) []*store.CalendarEvent {
 	return out
 }
 
+func invitationCopies(rows []*store.CalendarEvent, addr string) []*ical.Event {
+	var out []*ical.Event
+	var master *ical.Event
+	for _, r := range rows {
+		g := r.Guest(addr)
+		if g == nil || (g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER")) {
+			continue
+		}
+		ev := ToICal(r)
+		if r.RecurrenceID.IsZero() {
+			master = ev
+		}
+		out = append(out, ev)
+	}
+	if master != nil && master.RRule != "" {
+		for _, r := range rows {
+			g := r.Guest(addr)
+			if !r.RecurrenceID.IsZero() && g != nil && g.ScheduleAgent != "" &&
+				!strings.EqualFold(g.ScheduleAgent, "SERVER") &&
+				!slices.ContainsFunc(master.ExDates, r.RecurrenceID.Equal) {
+				master.ExDates = append(master.ExDates, r.RecurrenceID.In(master.Start.Location()))
+			}
+		}
+	}
+	return out
+}
+
 func cancelledCopies(rows []*store.CalendarEvent, minSeq int) []*ical.Event {
 	out := make([]*ical.Event, 0, len(rows))
 	for _, r := range rows {
@@ -295,19 +322,21 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 			return nil
 		}
 		master := after[0]
-		rows := []*store.CalendarEvent{master}
-		ev := ToICal(master)
-		ev.RRule, ev.ExDates, ev.Status = "", nil, "CANCELLED"
-		ev.RecurrenceID = cancelled.In(ev.Start.Location())
-		ev.Start, ev.End = ev.RecurrenceID, ev.RecurrenceID.Add(master.End.Sub(master.Start))
+		instance := master
 		for _, r := range before {
 			if r.RecurrenceID.Equal(cancelled) {
-				rows = append(rows, r)
-				loc := ev.Start.Location()
-				ev.Start, ev.End, ev.Summary = r.Start.In(loc), r.End.In(loc), r.Title
+				instance = r
+				break
 			}
 		}
-		for _, g := range guestsOf(rows) {
+		ev := ToICal(instance)
+		ev.RRule, ev.ExDates, ev.Status = "", nil, "CANCELLED"
+		ev.RecurrenceID = cancelled.In(ev.Start.Location())
+		ev.Sequence = max(ev.Sequence, master.Sequence)
+		if instance == master {
+			ev.Start, ev.End = ev.RecurrenceID, ev.RecurrenceID.Add(master.End.Sub(master.Start))
+		}
+		for _, g := range guestsOf([]*store.CalendarEvent{instance}) {
 			msgs = append(msgs, imipMessage{to: g, method: MethodCancel, events: []*ical.Event{ev},
 				subject: "Canceled event: " + subjectOf(ev), intro: "This event has been canceled."})
 		}
@@ -320,10 +349,7 @@ func (d *Deliverer) NotifyGuests(ctx context.Context, u *store.User, before, aft
 	default:
 		invited, present := guestAddresses(before), guestAddresses(after)
 		for _, g := range guestsOf(after) {
-			var evs []*ical.Event
-			for _, r := range rowsWith(after, g.Email) {
-				evs = append(evs, ToICal(r))
-			}
+			evs := invitationCopies(after, g.Email)
 			m := imipMessage{to: g, method: MethodRequest, events: evs,
 				subject: "Invitation: " + subjectOf(evs[0]), intro: orgName + " has invited you to this event."}
 			if invited[g.Email] {
