@@ -338,6 +338,9 @@ func attendeeProp(name string, a Attendee, attendee bool) *Prop {
 	if a.Name != "" {
 		p.SetParam("CN", a.Name)
 	}
+	if a.ScheduleAgent != "" && !strings.EqualFold(a.ScheduleAgent, "SERVER") {
+		p.SetParam("SCHEDULE-AGENT", a.ScheduleAgent)
+	}
 	if attendee {
 		p.SetParam("CUTYPE", "INDIVIDUAL")
 		role := a.Role
@@ -345,9 +348,6 @@ func attendeeProp(name string, a Attendee, attendee bool) *Prop {
 			role = "REQ-PARTICIPANT"
 		}
 		p.SetParam("ROLE", role)
-		if a.ScheduleAgent != "" && !strings.EqualFold(a.ScheduleAgent, "SERVER") {
-			p.SetParam("SCHEDULE-AGENT", a.ScheduleAgent)
-		}
 		stat := a.PartStat
 		if stat == "" {
 			stat = NeedsAction

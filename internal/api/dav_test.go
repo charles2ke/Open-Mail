@@ -769,19 +769,80 @@ func TestDAVAddressBookEnumeration(t *testing.T) {
 	c.want(201, "PUT", book+"b.vcf", vcard("b", "FN:b"))
 	out := c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
 		<prop><getetag/></prop><A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
-	if len(reHref.FindAllStringSubmatch(out, -1)) != 1 {
+	if len(reHref.FindAllStringSubmatch(out, -1)) != 2 {
 		t.Fatalf("unfiltered query limit: %s", out)
 	}
+	contains(t, out, book+"</D:href><D:status>HTTP/1.1 507", "<D:number-of-matches-within-limits/>")
 	out = c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
 		<prop><A:address-data/></prop><A:filter><A:prop-filter name="FN"><A:text-match match-type="equals">c</A:text-match></A:prop-filter></A:filter>
 		<A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
 	contains(t, out, book+"c.vcf", "FN:c")
-	lacks(t, out, book+"a.vcf", book+"b.vcf")
+	lacks(t, out, book+"a.vcf", book+"b.vcf", "number-of-matches-within-limits")
+	out = c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
+		<prop><getetag/></prop><A:limit><A:nresults>3</A:nresults></A:limit></A:addressbook-query>`)
+	lacks(t, out, "number-of-matches-within-limits")
+	if len(reHref.FindAllStringSubmatch(out, -1)) != 3 {
+		t.Fatalf("exact query limit: %s", out)
+	}
+	out = c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
+		<prop><getetag/></prop><A:filter><A:prop-filter name="FN"><A:text-match match-type="equals">missing</A:text-match></A:prop-filter></A:filter>
+		<A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
+	lacks(t, out, "number-of-matches-within-limits", "<D:response>")
+	out = c.want(207, "REPORT", book, `<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:">
+		<prop><getetag/></prop><A:filter><A:prop-filter name="FN"><A:text-match match-type="contains"></A:text-match></A:prop-filter></A:filter>
+		<A:limit><A:nresults>1</A:nresults></A:limit></A:addressbook-query>`)
+	contains(t, out, "<D:number-of-matches-within-limits/>", " 507 ")
 	out = c.want(207, "PROPFIND", book, `<propfind xmlns="DAV:" xmlns:A="urn:ietf:params:xml:ns:carddav"><prop><A:address-data/></prop></propfind>`, "Depth", "1")
 	contains(t, out, "FN:a", "FN:b", "FN:c")
 	out = c.want(207, "REPORT", book, `<A:addressbook-multiget xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns="DAV:"><prop><A:address-data/></prop><href>`+
 		book+`b.vcf</href></A:addressbook-multiget>`)
 	contains(t, out, "FN:b")
+}
+
+func TestDAVReportNames(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	u := e.user("ann@example.test", false)
+	c := e.dav(u)
+	calID, err := e.st.DefaultCalendarID(context.Background(), u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal, book := calendarHref(c.home, calID), c.home+"contacts/book/"
+	for _, tc := range []struct{ path, body string }{
+		{cal, `<C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav"/>`},
+		{cal, `<C:other-query xmlns:C="urn:ietf:params:xml:ns:caldav"/>`},
+		{cal, `<C:addressbook-multiget xmlns:C="urn:ietf:params:xml:ns:caldav"/>`},
+		{book, `<A:other-multiget xmlns:A="urn:ietf:params:xml:ns:carddav"/>`},
+		{book, `<A:calendar-query xmlns:A="urn:ietf:params:xml:ns:carddav"/>`},
+	} {
+		out := c.want(403, "REPORT", tc.path, tc.body)
+		contains(t, out, "<D:supported-report/>")
+	}
+}
+
+func TestDAVCalendarDataEnumeration(t *testing.T) {
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	u := e.user("ann@example.test", false)
+	c := e.dav(u)
+	id, err := e.st.DefaultCalendarID(context.Background(), u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal := calendarHref(c.home, id)
+	for _, name := range []string{"a", "b"} {
+		c.want(201, "PUT", cal+name+".ics", vevent(name, "DTSTART:20300107T090000Z\nSUMMARY:"+name+"\nX-CUSTOM:"+name))
+	}
+	out := c.want(207, "PROPFIND", cal, `<propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><prop><C:calendar-data/></prop></propfind>`, "Depth", "1")
+	contains(t, out, "SUMMARY:a", "SUMMARY:b", "X-CUSTOM:a", "X-CUSTOM:b")
+	out = c.want(207, "REPORT", cal, `<sync-collection xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><sync-token/><limit><nresults>1</nresults></limit><prop><C:calendar-data/></prop></sync-collection>`)
+	contains(t, out, "SUMMARY:a", "X-CUSTOM:a", "number-of-matches-within-limits", " 507 ")
+	lacks(t, out, "SUMMARY:b")
+	out = c.want(207, "REPORT", cal, `<C:calendar-query xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+		<prop><getetag/></prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+		<C:prop-filter name="X-CUSTOM"><C:text-match>b</C:text-match></C:prop-filter>
+		</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`)
+	contains(t, out, cal+"b.ics")
+	lacks(t, out, cal+"a.ics")
 }
 
 func TestDAVContactEmailPreferenceSync(t *testing.T) {

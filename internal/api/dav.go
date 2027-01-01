@@ -268,7 +268,7 @@ func (d *davReq) item(ctx context.Context, coll *davRes, name string) (*davRes, 
 	var obj *store.DAVObject
 	var err error
 	if coll.kind == davKindCalendar {
-		obj, err = d.st.DAVEvent(ctx, coll.cal.ID, name)
+		obj, err = d.st.DAVEventMetadataByName(ctx, coll.cal.ID, name)
 	} else {
 		obj, err = d.st.DAVCardMetadataByName(ctx, d.u.ID, name)
 	}
@@ -291,7 +291,7 @@ func (d *davReq) objects(ctx context.Context, coll *davRes, since int64, limit i
 	var list []*store.DAVObject
 	var err error
 	if coll.kind == davKindCalendar {
-		list, err = d.st.DAVEvents(ctx, coll.cal.ID, since)
+		list, err = d.st.DAVEventMetadata(ctx, coll.cal.ID, since, limit)
 	} else {
 		list, err = d.st.DAVCardMetadata(ctx, d.u.ID, since, limit)
 	}
@@ -354,7 +354,40 @@ func (d *davReq) load(ctx context.Context, list []*davRes) error {
 	if list[0].kind == davKindCard {
 		return d.loadCards(ctx, list)
 	}
-	return d.loadEvents(ctx, list)
+	for _, r := range list {
+		if !r.obj.MetadataOnly {
+			if err := d.loadEvents(ctx, []*davRes{r}); err != nil {
+				return err
+			}
+			continue
+		}
+		obj, err := d.eventWithData(ctx, r)
+		if err != nil {
+			return err
+		}
+		metadata := r.obj
+		r.obj = obj
+		err = d.loadEvents(ctx, []*davRes{r})
+		r.obj = metadata
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *davReq) eventWithData(ctx context.Context, r *davRes) (*store.DAVObject, error) {
+	obj, err := d.st.DAVEvent(ctx, r.cal.ID, r.name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, store.ErrPrecondition
+	}
+	if err != nil {
+		return nil, err
+	}
+	if obj.Rev != r.obj.Rev {
+		return nil, store.ErrPrecondition
+	}
+	return obj, nil
 }
 
 func etag(o *store.DAVObject) string { return `"` + strconv.FormatInt(o.Rev, 10) + `"` }
@@ -391,6 +424,11 @@ func (d *davReq) serve() error {
 		}
 		switch {
 		case d.r.Method == http.MethodPut && res.kind == davKindEvent:
+			if res.obj != nil && res.obj.MetadataOnly {
+				if res.obj, err = d.eventWithData(ctx, res); err != nil {
+					return err
+				}
+			}
 			return d.putEvent(ctx, res)
 		case d.r.Method == http.MethodPut:
 			return d.putCard(ctx, res)
@@ -594,14 +632,15 @@ func (d *davReq) multistatus(responses []string, tail string) error {
 	return nil
 }
 
-// cardMultistatus writes card bodies one at a time rather than retaining the
-// entire address book in memory. An error after headers aborts the response,
+// itemMultistatus writes item bodies one at a time rather than retaining the
+// entire collection in memory. An error after headers aborts the response,
 // so clients cannot mistake a partial sync for a complete one.
-func (d *davReq) cardMultistatus(ctx context.Context, list []*davRes, props []xml.Name, extra []string, tail string) error {
+func (d *davReq) itemMultistatus(ctx context.Context, list []*davRes, props []xml.Name, extra []string, tail string) error {
 	started := false
 	for _, r := range list {
-		if r.kind == davKindCard && slices.Contains(props, xml.Name{Space: nsCard, Local: "address-data"}) {
-			if err := d.loadCards(ctx, []*davRes{r}); err != nil {
+		if (r.kind == davKindCard && slices.Contains(props, xml.Name{Space: nsCard, Local: "address-data"})) ||
+			(r.kind == davKindEvent && slices.Contains(props, xml.Name{Space: nsCal, Local: "calendar-data"})) {
+			if err := d.load(ctx, []*davRes{r}); err != nil {
 				if started {
 					panic(http.ErrAbortHandler)
 				}
@@ -938,8 +977,9 @@ func (d *davReq) propfind(ctx context.Context, res *davRes) error {
 		// allprop leaves out what resources do not have.
 		return d.allprop(ctx, list)
 	}
-	if res.kind == davKindBook && !namesOnly && slices.Contains(props, xml.Name{Space: nsCard, Local: "address-data"}) {
-		return d.cardMultistatus(ctx, list, props, nil, "")
+	if (res.kind == davKindBook || res.kind == davKindCalendar || res.kind == davKindCard || res.kind == davKindEvent) &&
+		!namesOnly && slices.ContainsFunc(props, isDataProp) {
+		return d.itemMultistatus(ctx, list, props, nil, "")
 	}
 	out := make([]string, len(list))
 	for i, r := range list {
@@ -1053,39 +1093,21 @@ func (d *davReq) report(ctx context.Context, res *davRes) error {
 	if req == nil {
 		return davFail(http.StatusBadRequest, "", "the request has no report")
 	}
-	space := nsCal
+	space, name := nsCal, "calendar"
 	if res.kind == davKindBook {
-		space = nsCard
+		space, name = nsCard, "addressbook"
 	}
 	if res.kind == davKindCalendar || res.kind == davKindBook {
 		switch {
 		case req.name.Space == nsDAV && req.name.Local == "sync-collection":
 			return d.syncCollection(ctx, res, req)
-		case req.name.Space == space && strings.HasSuffix(req.name.Local, "-multiget"):
+		case req.name.Space == space && req.name.Local == name+"-multiget":
 			return d.multiget(ctx, res, req)
-		case req.name.Space == space && strings.HasSuffix(req.name.Local, "-query"):
+		case req.name.Space == space && req.name.Local == name+"-query":
 			return d.query(ctx, res, req)
 		}
 	}
 	return davFail(http.StatusForbidden, "<D:supported-report/>", "this report is not supported here")
-}
-
-// respondAll returns the responses for items, loading their content if the
-// properties include it.
-func (d *davReq) respondAll(ctx context.Context, list []*davRes, props []xml.Name) ([]string, error) {
-	if slices.ContainsFunc(props, isDataProp) {
-		if err := d.load(ctx, list); err != nil {
-			return nil, err
-		}
-	}
-	out := make([]string, len(list))
-	for i, r := range list {
-		var err error
-		if out[i], err = d.respond(ctx, r, props, false); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
 }
 
 func davGone(href string) string {
@@ -1124,14 +1146,7 @@ func (d *davReq) multiget(ctx context.Context, coll *davRes, req *xmlNode) error
 		list = append(list, r)
 	}
 	props, _ := wanted(req)
-	if coll.kind == davKindBook {
-		return d.cardMultistatus(ctx, list, props, missing, "")
-	}
-	out, err := d.respondAll(ctx, list, props)
-	if err != nil {
-		return err
-	}
-	return d.multistatus(append(out, missing...), "")
+	return d.itemMultistatus(ctx, list, props, missing, "")
 }
 
 // syncCollection reports what changed since a sync token (RFC 6578).
@@ -1175,15 +1190,7 @@ func (d *davReq) syncCollection(ctx context.Context, coll *davRes, req *xmlNode)
 			"<D:error><D:number-of-matches-within-limits/></D:error></D:response>")
 	}
 	tail := "<D:sync-token>" + davSyncToken + strconv.FormatInt(token, 10) + "</D:sync-token>"
-	if coll.kind == davKindBook {
-		return d.cardMultistatus(ctx, live, props, gone, tail)
-	}
-	out, err := d.respondAll(ctx, live, props)
-	if err != nil {
-		return err
-	}
-	out = append(out, gone...)
-	return d.multistatus(out, tail)
+	return d.itemMultistatus(ctx, live, props, gone, tail)
 }
 
 func (n *xmlNode) content() string {
@@ -1201,8 +1208,8 @@ func (d *davReq) query(ctx context.Context, coll *davRes, req *xmlNode) error {
 	}
 	limit := 0
 	filter := req.child(nsCard, "filter")
-	if coll.kind == davKindBook && (filter == nil || len(filter.children) == 0) && parseErr == nil && n > 0 {
-		limit = n
+	if coll.kind == davKindBook && (filter == nil || len(filter.children) == 0) && parseErr == nil && n > 0 && n < int(^uint(0)>>1) {
+		limit = n + 1
 	}
 	list, err := d.objects(ctx, coll, 0, limit)
 	if err != nil {
@@ -1211,23 +1218,23 @@ func (d *davReq) query(ctx context.Context, coll *davRes, req *xmlNode) error {
 	if coll.kind == davKindCalendar {
 		list, err = d.filterEvents(ctx, coll, list, req.child(nsCal, "filter"))
 	} else {
-		list, err = d.filterCards(ctx, list, filter, n)
+		matchLimit := 0
+		if parseErr == nil && n > 0 && n < int(^uint(0)>>1) {
+			matchLimit = n + 1
+		}
+		list, err = d.filterCards(ctx, list, filter, matchLimit)
 	}
 	if err != nil {
 		return err
 	}
+	var extra []string
 	if parseErr == nil && n > 0 && len(list) > n {
 		list = list[:n]
+		extra = append(extra, "<D:response>"+davHref(coll.href)+davStatus(http.StatusInsufficientStorage)+
+			"<D:error><D:number-of-matches-within-limits/></D:error></D:response>")
 	}
 	props, _ := wanted(req)
-	if coll.kind == davKindBook {
-		return d.cardMultistatus(ctx, list, props, nil, "")
-	}
-	out, err := d.respondAll(ctx, list, props)
-	if err != nil {
-		return err
-	}
-	return d.multistatus(out, "")
+	return d.itemMultistatus(ctx, list, props, extra, "")
 }
 
 // textMatch applies a text-match element to the values of a property.

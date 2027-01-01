@@ -46,9 +46,9 @@ func TestEncodeRoundTrip(t *testing.T) {
 		Zone:        "America/New_York",
 		RRule:       "FREQ=WEEKLY;BYDAY=FR",
 		ExDates:     []time.Time{time.Date(2024, 3, 15, 9, 30, 0, 0, ny)},
-		Organizer:   &Attendee{Email: "alice@example.test", Name: "Alice, A."},
+		Organizer:   &Attendee{Email: "alice@example.test", Name: "Alice, A.", ScheduleAgent: "CLIENT"},
 		Attendees: []Attendee{
-			{Email: "bob@example.test", Name: `Team^nWest, "Ops"`, PartStat: Accepted, RSVP: true},
+			{Email: "bob@example.test", Name: `Team^nWest, "Ops"`, PartStat: Accepted, ScheduleAgent: "NONE", RSVP: true},
 			{Email: "carol@example.test", PartStat: NeedsAction, Role: "OPT-PARTICIPANT"},
 		},
 	}
@@ -81,11 +81,13 @@ func TestEncodeRoundTrip(t *testing.T) {
 	if out.Sequence != 2 || out.RRule != in.RRule || len(out.ExDates) != 1 || !out.ExDates[0].Equal(in.ExDates[0]) {
 		t.Errorf("recurrence: %d %q %v", out.Sequence, out.RRule, out.ExDates)
 	}
-	if out.Organizer == nil || out.Organizer.Email != "alice@example.test" || out.Organizer.Name != "Alice, A." {
+	if out.Organizer == nil || out.Organizer.Email != "alice@example.test" || out.Organizer.Name != "Alice, A." ||
+		out.Organizer.ScheduleAgent != "CLIENT" {
 		t.Errorf("organizer: %+v", out.Organizer)
 	}
 	if len(out.Attendees) != 2 || out.Attendees[0].Name != in.Attendees[0].Name ||
-		out.Attendees[0].PartStat != Accepted || !out.Attendees[0].RSVP || out.Attendees[1].Role != "OPT-PARTICIPANT" {
+		out.Attendees[0].PartStat != Accepted || out.Attendees[0].ScheduleAgent != "NONE" ||
+		!out.Attendees[0].RSVP || out.Attendees[1].Role != "OPT-PARTICIPANT" {
 		t.Errorf("attendees: %+v", out.Attendees)
 	}
 }

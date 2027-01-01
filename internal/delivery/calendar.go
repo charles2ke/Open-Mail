@@ -41,7 +41,7 @@ func ToICal(e *store.CalendarEvent) *ical.Event {
 		}
 	}
 	if e.Organizer != "" {
-		ev.Organizer = &ical.Attendee{Email: e.Organizer, Name: e.OrganizerName}
+		ev.Organizer = &ical.Attendee{Email: e.Organizer, Name: e.OrganizerName, ScheduleAgent: e.OrganizerScheduleAgent}
 		for _, g := range e.Guests {
 			role := "REQ-PARTICIPANT"
 			if g.Optional {
@@ -86,6 +86,7 @@ func FromICal(ev *ical.Event) *store.CalendarEvent {
 	}
 	if ev.Organizer != nil {
 		e.Organizer, e.OrganizerName = email.NormalizeAddress(ev.Organizer.Email), ev.Organizer.Name
+		e.OrganizerScheduleAgent = ev.Organizer.ScheduleAgent
 	}
 	for _, a := range ev.Attendees {
 		addr := email.NormalizeAddress(a.Email)
@@ -175,6 +176,14 @@ func (d *Deliverer) sendIMIP(ctx context.Context, u *store.User, from email.Addr
 	now := d.now()
 	for _, ev := range m.events {
 		ev.Stamp = now
+		// RFC 6638 requires servers to omit SCHEDULE-AGENT from scheduling
+		// messages; it controls delivery on a scheduling object resource.
+		if ev.Organizer != nil {
+			ev.Organizer.ScheduleAgent = ""
+		}
+		for i := range ev.Attendees {
+			ev.Attendees[i].ScheduleAgent = ""
+		}
 	}
 	cal := &ical.Calendar{Method: m.method, Events: m.events}
 	text, body := inviteBody(m.intro, m.events[0], m.method, m.comment)
@@ -353,6 +362,9 @@ var replyVerbs = map[string][2]string{
 func (d *Deliverer) SendReply(ctx context.Context, u *store.User, row *store.CalendarEvent, status, comment string, auto bool) error {
 	verb, ok := replyVerbs[status]
 	if !ok || !row.Invitation() || row.Organizer == "" {
+		return nil
+	}
+	if agent := row.OrganizerScheduleAgent; agent != "" && !strings.EqualFold(agent, "SERVER") {
 		return nil
 	}
 	from := d.senderFor(ctx, u, row.InvitedAs)

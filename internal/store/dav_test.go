@@ -7,6 +7,35 @@ import (
 	"time"
 )
 
+func TestDAVEventMetadata(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	u := newTestUser(t, st, "ann@example.test")
+	cal, err := st.DefaultCalendarID(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2030, 1, 7, 9, 0, 0, 0, time.UTC)
+	for _, name := range []string{"a", "b"} {
+		ev := &CalendarEvent{UID: name, Kind: KindEvent, Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}
+		if err := st.PutDAVEvent(ctx, cal, name+".ics", 0, []*CalendarEvent{ev}, []byte("extra")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := st.DAVEventMetadata(ctx, cal, 0, 1)
+	if err != nil || len(list) != 1 || list[0].Name != "a.ics" || !list[0].MetadataOnly || list[0].Data != nil {
+		t.Fatalf("limited metadata: %+v, %v", list, err)
+	}
+	second, err := st.DAVEventMetadataByName(ctx, cal, "b.ics")
+	if err != nil || !second.MetadataOnly || second.Data != nil {
+		t.Fatalf("metadata by name: %+v, %v", second, err)
+	}
+	full, err := st.DAVEvent(ctx, cal, "b.ics")
+	if err != nil || full.Rev != second.Rev || string(full.Data) != "extra" {
+		t.Fatalf("full event: %+v, %v", full, err)
+	}
+}
+
 func TestDAVTracksEveryChange(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)

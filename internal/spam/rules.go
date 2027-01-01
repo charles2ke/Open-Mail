@@ -212,13 +212,22 @@ func links(m *email.Message) (toIP, mismatch bool) {
 				continue
 			}
 			shown := hostRE.FindStringSubmatch(strings.TrimSpace(text))
-			if u, err := url.Parse(strings.TrimSpace(href)); err == nil && shown != nil && (u.Scheme == "http" || u.Scheme == "https") &&
+			if u, err := url.Parse(strings.TrimSpace(href)); err == nil && shown != nil && publicTopLevelDomain(shown[1]) && (u.Scheme == "http" || u.Scheme == "https") &&
 				orgDomain(shown[1]) != orgDomain(u.Hostname()) {
 				mismatch = true
 			}
 			href, text = "", ""
 		}
 	}
+}
+
+func publicTopLevelDomain(host string) bool {
+	i := strings.LastIndexByte(host, '.')
+	if i < 0 {
+		return false
+	}
+	_, icann := publicsuffix.PublicSuffix(strings.ToLower(host[i+1:]))
+	return icann
 }
 
 // Resolver looks up addresses, like net.Resolver.

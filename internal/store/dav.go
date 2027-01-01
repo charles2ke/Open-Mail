@@ -77,6 +77,33 @@ func (s *Store) DAVEvents(ctx context.Context, calID, since int64) ([]*DAVObject
 		AND (deleted = 0 OR ? > 0) ORDER BY rev, name`, calID, since, since)
 }
 
+// DAVEventMetadata returns event metadata without fetching stored extras.
+// A positive limit bounds the number of rows returned.
+func (s *Store) DAVEventMetadata(ctx context.Context, calID, since int64, limit int) ([]*DAVObject, error) {
+	query := `SELECT name, uid, rev, deleted, 0, NULL FROM dav_events WHERE calendar_id = ? AND rev > ?
+		AND (deleted = 0 OR ? > 0) ORDER BY rev, name`
+	args := []any{calID, since, since}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	list, err := queryDAV(ctx, s.db, query, args...)
+	for _, o := range list {
+		o.MetadataOnly = true
+	}
+	return list, err
+}
+
+// DAVEventMetadataByName returns one event without its stored extras.
+func (s *Store) DAVEventMetadataByName(ctx context.Context, calID int64, name string) (*DAVObject, error) {
+	o, err := oneDAV(ctx, s.db, `SELECT name, uid, rev, deleted, 0, NULL
+		FROM dav_events WHERE calendar_id = ? AND name = ? AND deleted = 0`, calID, name)
+	if o != nil {
+		o.MetadataOnly = true
+	}
+	return o, err
+}
+
 // DAVEvent returns the object with the name in a calendar.
 func (s *Store) DAVEvent(ctx context.Context, calID int64, name string) (*DAVObject, error) {
 	return oneDAV(ctx, s.db, davEventByID, calID, name)

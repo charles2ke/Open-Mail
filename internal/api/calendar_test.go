@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -352,6 +353,134 @@ func TestCalendarFeedExportImport(t *testing.T) {
 	}
 	if code, _ := importICS(holidayCal.ID, exported); code != http.StatusForbidden {
 		t.Errorf("importing into a holiday calendar: %d", code)
+	}
+}
+
+func TestDAVOrganizerScheduleAgentAndRange(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	alice := e.user("alice@example.test", false)
+	c := e.dav(alice)
+	calID, calPath := c.calendar(alice)
+	data := vevent("organizer-agent", `
+ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:alice@example.test
+ATTENDEE:mailto:bob@example.test
+DTSTART:20300311T140000Z
+DTEND:20300311T150000Z
+SUMMARY:Planning`)
+	path := calPath + "organizer-agent.ics"
+	c.want(http.StatusCreated, "PUT", path, data)
+	rows, err := e.st.EventSeries(ctx, calID, "organizer-agent")
+	if err != nil || len(rows) != 1 || rows[0].OrganizerScheduleAgent != "CLIENT" {
+		t.Fatalf("stored organizer agent: %+v, %v", rows, err)
+	}
+	code, exported, _ := c.do("GET", path, "")
+	if code != http.StatusOK || !strings.Contains(exported, "SCHEDULE-AGENT=CLIENT:mailto:alice@example.test") {
+		t.Fatalf("CalDAV response lost organizer agent: %d\n%s", code, exported)
+	}
+	if q, err := e.st.ListQueue(ctx, alice.ID); err != nil || len(q) != 1 {
+		t.Fatalf("organizer agent suppressed invitation to server-managed attendee: %+v, %v", q, err)
+	}
+	updated := strings.Replace(exported, ";SCHEDULE-AGENT=CLIENT:mailto:alice@example.test", ":mailto:alice@example.test", 1)
+	if updated == exported {
+		t.Fatalf("organizer agent was not removed from:\n%s", exported)
+	}
+	c.want(http.StatusNoContent, "PUT", path, updated)
+	rows, err = e.st.EventSeries(ctx, calID, "organizer-agent")
+	if err != nil || len(rows) != 1 || rows[0].OrganizerScheduleAgent != "" {
+		t.Fatalf("updated organizer agent: %+v, %v", rows, err)
+	}
+	if q, err := e.st.ListQueue(ctx, alice.ID); err != nil || len(q) != 1 {
+		t.Fatalf("changing only the organizer agent sent an invitation: %+v, %v", q, err)
+	}
+
+	rangeData := crlf(`BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:range-event
+DTSTART:20300304T140000Z
+DTEND:20300304T150000Z
+RRULE:FREQ=WEEKLY;COUNT=4
+SUMMARY:Weekly
+END:VEVENT
+BEGIN:VEVENT
+UID:range-event
+RECURRENCE-ID;RANGE=THISANDFUTURE:20300311T140000Z
+DTSTART:20300311T150000Z
+DTEND:20300311T160000Z
+SUMMARY:Shifted onward
+END:VEVENT
+END:VCALENDAR
+`)
+	code, body, _ := c.do("PUT", calPath+"range-event.ics", rangeData)
+	if code != http.StatusForbidden || !strings.Contains(body, "recurrence ranges are not supported") {
+		t.Fatalf("RANGE PUT: %d %s", code, body)
+	}
+	if rows, err := e.st.EventSeries(ctx, calID, "range-event"); err != nil || len(rows) != 0 {
+		t.Fatalf("unsupported range was stored: %+v, %v", rows, err)
+	}
+}
+
+func TestDAVReplyUsesOrganizerScheduleAgent(t *testing.T) {
+	d := &davReq{r: httptest.NewRequest(http.MethodPut, "/", nil)}
+	for _, tc := range []struct {
+		organizerAgent string
+		attendeeAgent  string
+		wantReply      bool
+	}{
+		{"CLIENT", "SERVER", false},
+		{"NONE", "SERVER", false},
+		{"SERVER", "CLIENT", false},
+		{"", "NONE", false},
+		{"SERVER", "SERVER", true},
+		{"", "", true},
+	} {
+		row := &store.CalendarEvent{OrganizerScheduleAgent: tc.organizerAgent, InvitedAs: "me@example.test",
+			Guests: []store.EventGuest{{Email: "me@example.test", ScheduleAgent: tc.attendeeAgent}}}
+		got := d.serverReplyRows([]*store.CalendarEvent{row})
+		if (len(got) == 1) != tc.wantReply {
+			t.Errorf("organizer agent %q, attendee agent %q: got %d replies, want %v",
+				tc.organizerAgent, tc.attendeeAgent, len(got), tc.wantReply)
+		}
+	}
+}
+
+func TestDAVInvitationAcceptanceHonorsOrganizerAgent(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, Options{AllowInsecureAuth: true})
+	bob := e.user("bob@example.test", false)
+	c := e.dav(bob)
+	calID, calPath := c.calendar(bob)
+	start := time.Date(2030, 3, 11, 14, 0, 0, 0, time.UTC)
+	request := &ical.Calendar{Method: delivery.MethodRequest, Events: []*ical.Event{{
+		UID: "client-organizer-invite", Summary: "Planning", Start: start, End: start.Add(time.Hour), Zone: "UTC",
+		Organizer: &ical.Attendee{Email: "alice@example.test", ScheduleAgent: "CLIENT"},
+		Attendees: []ical.Attendee{{Email: bob.Email, PartStat: ical.NeedsAction, ScheduleAgent: "SERVER"}},
+	}}}
+	row, err := e.d.ApplyRequest(ctx, bob, "alice@example.test", request, true)
+	if err != nil || row == nil {
+		t.Fatalf("adding invitation: %+v, %v", row, err)
+	}
+	objects, err := e.st.DAVEvents(ctx, calID, 0)
+	if err != nil || len(objects) != 1 || objects[0].UID != row.UID {
+		t.Fatalf("DAV invitation resource: %+v, %v", objects, err)
+	}
+	path := calPath + objects[0].Name
+	code, exported, _ := c.do(http.MethodGet, path, "")
+	if code != http.StatusOK || !strings.Contains(exported, "SCHEDULE-AGENT=CLIENT:mailto:alice@example.test") {
+		t.Fatalf("invitation roundtrip lost organizer agent: %d\n%s", code, exported)
+	}
+	accepted := strings.Replace(exported, "PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED", 1)
+	if accepted == exported {
+		t.Fatalf("invitation has no attendee status to accept:\n%s", exported)
+	}
+	c.want(http.StatusNoContent, http.MethodPut, path, accepted)
+	rows, err := e.st.EventSeries(ctx, calID, row.UID)
+	if err != nil || len(rows) != 1 || rows[0].MyStatus() != store.PartAccepted {
+		t.Fatalf("accepted invitation: %+v, %v", rows, err)
+	}
+	if q, err := e.st.ListQueue(ctx, bob.ID); err != nil || len(q) != 0 {
+		t.Fatalf("server replied despite organizer CLIENT agent: %+v, %v", q, err)
 	}
 }
 

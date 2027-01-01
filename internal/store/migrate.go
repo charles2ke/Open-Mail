@@ -406,7 +406,12 @@ const schemaV13 = `
 ALTER TABLE event_attendees ADD COLUMN schedule_agent TEXT NOT NULL DEFAULT 'SERVER';
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13}
+const schemaV14 = `
+-- Preserve the organizer's scheduling agent when calendar events are stored.
+ALTER TABLE calendar_events ADD COLUMN organizer_schedule_agent TEXT NOT NULL DEFAULT '';
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {

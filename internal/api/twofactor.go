@@ -65,12 +65,9 @@ func (a *API) setupTwoFactor(w http.ResponseWriter, r *http.Request, c *reqCtx) 
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	if err := a.confirmPassword(r, c, req.Password); err != nil {
-		return err
-	}
-	secret, err := a.st.BeginTwoFactor(r.Context(), c.user.ID, c.token)
+	secret, err := a.auth.BeginTwoFactor(r.Context(), a.clientAddr(r), c.user.ID, c.user.Email, req.Password, c.token, a.sessions)
 	if err != nil {
-		return err
+		return confirmErr(err)
 	}
 	uri := totp.URL(secret, a.opts.Hostname, c.user.Email)
 	code, err := qr.Encode(uri, qr.M)
@@ -86,7 +83,7 @@ func (a *API) enableTwoFactor(w http.ResponseWriter, r *http.Request, c *reqCtx)
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	codes, err := a.auth.EnableTwoFactor(r.Context(), c.user.ID, c.user.Email, req.Code, c.token)
+	codes, err := a.auth.EnableTwoFactor(r.Context(), c.user.ID, c.user.Email, req.Code, c.token, a.sessions)
 	if err != nil {
 		return err
 	}
@@ -99,11 +96,8 @@ func (a *API) disableTwoFactor(w http.ResponseWriter, r *http.Request, c *reqCtx
 	if err := decode(w, r, &req, 0); err != nil {
 		return err
 	}
-	if err := a.confirmBoth(r, c, req); err != nil {
-		return err
-	}
-	if err := a.st.DisableTwoFactor(r.Context(), c.user.ID); err != nil {
-		return err
+	if err := a.auth.DisableTwoFactor(r.Context(), a.clientAddr(r), c.user.Email, req.Password, req.Code, c.token, a.sessions); err != nil {
+		return confirmErr(err)
 	}
 	a.audit(r, c.user.Email, "2fa.disable", c.user.Email, "")
 	return ok(w, map[string]bool{"ok": true})
@@ -146,12 +140,9 @@ func (a *API) createAppPassword(w http.ResponseWriter, r *http.Request, c *reqCt
 	}
 	// An app password outlives the session, so a session alone, for example
 	// on an unlocked computer, must not suffice to create one.
-	if err := a.confirmPassword(r, c, req.Password); err != nil {
-		return err
-	}
-	ap, secret, err := a.st.CreateAppPassword(r.Context(), c.user.ID, req.Name)
+	ap, secret, err := a.auth.CreateAppPassword(r.Context(), a.clientAddr(r), c.user.Email, req.Password, req.Name, c.token, a.sessions)
 	if err != nil {
-		return err
+		return confirmErr(err)
 	}
 	a.audit(r, c.user.Email, "app_password.create", c.user.Email, ap.Name)
 	return writeJSON(w, http.StatusCreated, map[string]any{"app_password": ap, "secret": secret})

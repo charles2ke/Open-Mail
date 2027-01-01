@@ -66,41 +66,49 @@ func (s *Store) GetTwoFactor(ctx context.Context, userID int64) (TwoFactorStatus
 	return st, err
 }
 
-// BeginTwoFactor stores a new authenticator secret, which takes effect once
-// EnableTwoFactor confirms that the user's app produces its codes.
-func (s *Store) BeginTwoFactor(ctx context.Context, userID int64, keepTokens ...string) (secret string, err error) {
+// BeginTwoFactor stores a new authenticator secret bound to the currently
+// authorized session and confirmed password hash.
+func (s *Store) BeginTwoFactor(ctx context.Context, userID int64, keepToken, passwordHash string, policy SessionPolicy) (secret string, err error) {
 	secret = totp.NewSecret()
 	err = s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		if err := validateAuthorizingSessionTx(ctx, tx, userID, keepToken, policy); err != nil {
+			return err
+		}
+		var currentHash string
+		err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ? AND disabled = 0`, userID).Scan(&currentHash)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidCredentials
+			}
+			return err
+		}
+		if currentHash != passwordHash {
+			return ErrInvalidCredentials
+		}
 		var enabled bool
 		var created int64
 		var setupToken string
-		err := tx.QueryRowContext(ctx, `SELECT enabled, created_at, setup_token FROM two_factor WHERE user_id = ?`, userID).Scan(&enabled, &created, &setupToken)
+		err = tx.QueryRowContext(ctx, `SELECT enabled, created_at, setup_token FROM two_factor WHERE user_id = ?`, userID).Scan(&enabled, &created, &setupToken)
 		if err == nil {
 			if enabled {
 				return invalid("two-factor authentication is already on")
 			}
 			if nowUnix()-created < int64(setupLifetime/time.Second) {
-				token := ""
-				if len(keepTokens) > 0 {
-					token = hashToken(keepTokens[0])
-				}
-				// An empty token denotes a pre-binding legacy row. A password-
-				// confirmed setup may replace it instead of waiting for expiry.
-				if setupToken != "" && setupToken != token {
+				// Empty legacy bindings can be replaced; older token-only
+				// bindings still require their original session.
+				boundToken, _, hasBinding := strings.Cut(setupToken, ":")
+				if (hasBinding && boundToken != hashToken(keepToken)) ||
+					(!hasBinding && setupToken != "" && setupToken != hashToken(keepToken)) {
 					return invalid("an unfinished setup is already in progress")
 				}
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		token := ""
-		if len(keepTokens) > 0 {
-			token = hashToken(keepTokens[0])
-		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO two_factor(user_id, secret, enabled, last_step, created_at, setup_token)
 			VALUES (?, ?, 0, 0, ?, ?)
 			ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, enabled = 0, last_step = 0,
-			created_at = excluded.created_at, setup_token = excluded.setup_token`, userID, secret, nowUnix(), token)
+			created_at = excluded.created_at, setup_token = excluded.setup_token`, userID, secret, nowUnix(), twoFactorSetupBinding(keepToken, passwordHash))
 		if err != nil {
 			return err
 		}
@@ -115,8 +123,18 @@ func (s *Store) BeginTwoFactor(ctx context.Context, userID int64, keepTokens ...
 // EnableTwoFactor turns two-factor authentication on after checking a code
 // from the user's app. It returns new recovery codes and ends the user's
 // other sessions, which were started with the password alone.
-func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepToken string) (recovery []string, err error) {
+func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepToken string, policy SessionPolicy) (recovery []string, err error) {
 	err = s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
+		if err := validateAuthorizingSessionTx(ctx, tx, userID, keepToken, policy); err != nil {
+			return err
+		}
+		var currentHash string
+		if err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ? AND disabled = 0`, userID).Scan(&currentHash); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidCredentials
+			}
+			return err
+		}
 		var secret string
 		var enabled bool
 		var created int64
@@ -133,13 +151,17 @@ func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepTok
 		if nowUnix()-created >= int64(setupLifetime/time.Second) {
 			return invalid("the two-factor setup has expired; start it again")
 		}
-		// Rows created before setup binding (or by a failed migration) have an
-		// empty setup token. Never allow those legacy pending setups to enable.
-		if setupToken == "" {
+		// Rows created before setup binding cannot prove which password was
+		// confirmed when enrollment began.
+		boundToken, boundPasswordFingerprint, hasBinding := strings.Cut(setupToken, ":")
+		if !hasBinding || boundToken == "" || boundPasswordFingerprint == "" {
 			return invalid("the two-factor setup is invalid; start it again")
 		}
-		if setupToken != hashToken(keepToken) {
+		if boundToken != hashToken(keepToken) {
 			return invalid("the two-factor setup belongs to another session")
+		}
+		if boundPasswordFingerprint != hashToken(currentHash) {
+			return invalid("the password changed; start the two-factor setup again")
 		}
 		step, ok := totp.Match(secret, normalizeCode(code), time.Now(), 0)
 		if !ok {
@@ -156,6 +178,29 @@ func (s *Store) EnableTwoFactor(ctx context.Context, userID int64, code, keepTok
 		return err
 	})
 	return recovery, err
+}
+
+func twoFactorSetupBinding(token, passwordHash string) string {
+	return hashToken(token) + ":" + hashToken(passwordHash)
+}
+
+func validateAuthorizingSessionTx(ctx context.Context, tx *sql.Tx, userID int64, token string, policy SessionPolicy) error {
+	var owner int64
+	var created, seen, expires int64
+	var disabled bool
+	err := tx.QueryRowContext(ctx, `SELECT s.user_id, s.created_at, s.last_seen_at, s.expires_at, u.disabled
+		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, hashToken(token)).
+		Scan(&owner, &created, &seen, &expires, &disabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInvalidCredentials
+	}
+	if err != nil {
+		return err
+	}
+	if owner != userID || disabled || !policy.valid(time.Now(), created, seen, expires) {
+		return ErrInvalidCredentials
+	}
+	return nil
 }
 
 // ResetRecoveryCodes replaces a user's recovery codes.
@@ -196,6 +241,71 @@ func (s *Store) DisableTwoFactor(ctx context.Context, userID int64) error {
 		_, err = tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ?`, userID)
 		emit(Change{Kind: UserChanged, UserID: userID})
 		return err
+	})
+}
+
+// DisableTwoFactorConfirmed disables two-factor authentication only if the
+// password snapshot was verified and the supplied second factor is valid.
+// Password hashing is done before the write transaction; the transaction
+// rejects a password change between verification and the protected mutation.
+func (s *Store) DisableTwoFactorConfirmed(ctx context.Context, userID int64, passwordHash, code, sessionToken string, policy SessionPolicy) error {
+	return s.write(ctx, func(tx *sql.Tx, emit emitFunc) error {
+		if err := validateAuthorizingSessionTx(ctx, tx, userID, sessionToken, policy); err != nil {
+			return err
+		}
+		var currentHash string
+		var disabled bool
+		err := tx.QueryRowContext(ctx, `SELECT password_hash, disabled FROM users WHERE id = ?`, userID).
+			Scan(&currentHash, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalidCredentials
+		}
+		if err != nil {
+			return err
+		}
+		if disabled || currentHash != passwordHash {
+			return ErrInvalidCredentials
+		}
+
+		var secret string
+		var last int64
+		err = tx.QueryRowContext(ctx, `SELECT secret, last_step FROM two_factor WHERE user_id = ? AND enabled = 1`, userID).
+			Scan(&secret, &last)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		code = normalizeCode(code)
+		if strings.TrimSpace(code) == "" {
+			return ErrTwoFactorRequired
+		}
+		if step, ok := totp.Match(secret, code, time.Now(), last); ok {
+			if _, err := tx.ExecContext(ctx, `UPDATE two_factor SET last_step = ? WHERE user_id = ?`, step, userID); err != nil {
+				return err
+			}
+		} else {
+			res, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ? AND hash = ?`, userID, hashToken(code))
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrWrongCode
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM two_factor WHERE user_id = ? AND enabled = 1`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+		emit(Change{Kind: UserChanged, UserID: userID})
+		return nil
 	})
 }
 
@@ -352,7 +462,7 @@ type AppPassword struct {
 
 // CreateAppPassword creates an app password and returns its secret, which
 // is stored only as a hash.
-func (s *Store) CreateAppPassword(ctx context.Context, userID int64, name string) (*AppPassword, string, error) {
+func (s *Store) CreateAppPassword(ctx context.Context, userID int64, name, passwordHash, sessionToken string, policy SessionPolicy) (*AppPassword, string, error) {
 	name = strings.Join(strings.Fields(name), " ")
 	if name == "" {
 		return nil, "", invalid("enter a name for the app password")
@@ -361,6 +471,22 @@ func (s *Store) CreateAppPassword(ctx context.Context, userID int64, name string
 	secret := randomCode(appPasswordLength)
 	ap := &AppPassword{Name: name, CreatedAt: fromUnix(nowUnix())}
 	err := s.write(ctx, func(tx *sql.Tx, _ emitFunc) error {
+		if err := validateAuthorizingSessionTx(ctx, tx, userID, sessionToken, policy); err != nil {
+			return err
+		}
+		var currentHash string
+		var disabled bool
+		err := tx.QueryRowContext(ctx, `SELECT password_hash, disabled FROM users WHERE id = ?`, userID).
+			Scan(&currentHash, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalidCredentials
+		}
+		if err != nil {
+			return err
+		}
+		if disabled || currentHash != passwordHash {
+			return ErrInvalidCredentials
+		}
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_passwords WHERE user_id = ?`, userID).Scan(&n); err != nil {
 			return err

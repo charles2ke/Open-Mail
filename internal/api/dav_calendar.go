@@ -186,6 +186,9 @@ func (d *davReq) readEvent() ([]*ical.Event, error) {
 		if ev.UID == "" || ev.UID != cal.Events[0].UID || seen[rowKey(ev.RecurrenceID)] || cal.Method != "" {
 			return nil, davFail(http.StatusForbidden, "<C:valid-calendar-object-resource/>", "an object must hold one event with a UID")
 		}
+		if p := ev.Source.Get("RECURRENCE-ID"); p != nil && len(p.Params["RANGE"]) > 0 {
+			return nil, badCalendarData("recurrence ranges are not supported")
+		}
 		seen[rowKey(ev.RecurrenceID)] = true
 		if ev.Start.IsZero() {
 			return nil, badCalendarData("the event needs a start")
@@ -218,28 +221,14 @@ func (d *davReq) serverSchedules(evs []*ical.Event) bool {
 	return true
 }
 
-// putSchedules reports whether this PUT is to be scheduled by the server.
-// The organizer controls invitations; only the user's attendee controls
-// replies. An unrelated attendee's agent must not suppress either action.
-func (d *davReq) putSchedules(evs []*ical.Event, before []*store.CalendarEvent, isOwn func(string) bool) bool {
-	invitation := slices.ContainsFunc(before, (*store.CalendarEvent).Invitation)
-	if !invitation && len(before) == 0 {
-		for _, ev := range evs {
-			if ev.Organizer != nil && !isOwn(ev.Organizer.Email) {
-				invitation = true
-				break
-			}
-		}
-	}
+// putSchedules reports whether this PUT should trigger the server's
+// scheduling action. Invitation replies use the organizer agent, while
+// messages sent to guests use each attendee's agent.
+func (d *davReq) putSchedules(before, after []*store.CalendarEvent) bool {
+	invitation := slices.ContainsFunc(before, (*store.CalendarEvent).Invitation) ||
+		slices.ContainsFunc(after, (*store.CalendarEvent).Invitation)
 	if invitation {
 		return !strings.EqualFold(d.r.Header.Get("Schedule-Reply"), "F")
-	}
-	for _, ev := range evs {
-		for _, p := range ev.Source.GetAll("ORGANIZER") {
-			if agent := p.Param("SCHEDULE-AGENT"); agent != "" && !strings.EqualFold(agent, "SERVER") {
-				return false
-			}
-		}
 	}
 	return true
 }
@@ -249,8 +238,13 @@ func (d *davReq) serverReplyRows(rows []*store.CalendarEvent) []*store.CalendarE
 		return nil
 	}
 	return slices.DeleteFunc(slices.Clone(rows), func(row *store.CalendarEvent) bool {
-		g := row.Guest(row.InvitedAs)
-		return g != nil && g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER")
+		// Keep the attendee-agent gate for existing CalDAV deletion behavior,
+		// and also honor the organizer agent persisted on invitation copies.
+		if g := row.Guest(row.InvitedAs); g != nil && g.ScheduleAgent != "" && !strings.EqualFold(g.ScheduleAgent, "SERVER") {
+			return true
+		}
+		agent := row.OrganizerScheduleAgent
+		return agent != "" && !strings.EqualFold(agent, "SERVER")
 	})
 }
 
@@ -313,7 +307,7 @@ func (d *davReq) putEvent(ctx context.Context, res *davRes) error {
 	if err != nil {
 		return err
 	}
-	if d.putSchedules(evs, before, isOwn) {
+	if d.putSchedules(before, after) {
 		if len(before) == 0 {
 			for _, r := range after {
 				if r.Invitation() && r.MyStatus() != store.PartNeedsAction {
@@ -344,6 +338,7 @@ func sameMeeting(before, after []*store.CalendarEvent) bool {
 			c := *cloneEvent(r)
 			c.ID, c.Sequence, c.Busy = 0, 0, false
 			c.CreatedAt, c.UpdatedAt = time.Time{}, time.Time{}
+			c.OrganizerScheduleAgent = ""
 			for j := range c.Guests {
 				c.Guests[j].Status = ""
 			}
@@ -370,6 +365,9 @@ func (d *davReq) eventRows(before []*store.CalendarEvent, evs []*ical.Event, isO
 		}
 		if old != nil {
 			r.Kind, r.OOFDecline, r.OOFMessage, r.OOFReply = old.Kind, old.OOFDecline, old.OOFMessage, old.OOFReply
+			if ev.Source.Get("ORGANIZER") == nil {
+				r.OrganizerScheduleAgent = old.OrganizerScheduleAgent
+			}
 			if r.AllDay && old.AllDay {
 				r.TimeZone = old.TimeZone
 			}
@@ -678,12 +676,13 @@ func (d *davReq) filterVEvent(ctx context.Context, coll *davRes, list []*davRes,
 	if len(props) == 0 {
 		return list, nil
 	}
-	if err := d.load(ctx, list); err != nil {
-		return nil, err
-	}
 	var out []*davRes
 	for _, r := range list {
+		if err := d.load(ctx, []*davRes{r}); err != nil {
+			return nil, err
+		}
 		root, err := ical.Parse(r.data)
+		r.data = nil
 		if err != nil {
 			continue
 		}

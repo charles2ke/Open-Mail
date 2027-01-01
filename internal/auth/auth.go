@@ -300,20 +300,96 @@ func (a *Authenticator) VerifyPassword(ctx context.Context, remote, username, pa
 	return err
 }
 
+// BeginTwoFactor confirms the password and starts an enrollment bound to the
+// current session and password hash.
+func (a *Authenticator) BeginTwoFactor(ctx context.Context, remote string, userID int64, username, password, sessionToken string,
+	policy store.SessionPolicy) (string, error) {
+	u, err := a.attempt(ctx, store.SourceWeb, remote, username, func(login string) (*store.User, error) {
+		return a.check(ctx, func() (*store.User, error) {
+			return a.st.Authenticate(ctx, login, password)
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	if u.ID != userID {
+		return "", store.ErrInvalidCredentials
+	}
+	secret, err := a.st.BeginTwoFactor(ctx, userID, sessionToken, u.PasswordHash, policy)
+	if err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
 // EnableTwoFactor verifies an enrollment code under the per-account code
 // limiter before atomically enabling 2FA.
-func (a *Authenticator) EnableTwoFactor(ctx context.Context, userID int64, username, code, keepToken string) ([]string, error) {
+func (a *Authenticator) EnableTwoFactor(ctx context.Context, userID int64, username, code, keepToken string, policy store.SessionPolicy) ([]string, error) {
 	login := email.NormalizeAddress(username)
 	if !a.byCode.Begin(login) {
 		return nil, ErrThrottled
 	}
-	codes, err := a.st.EnableTwoFactor(ctx, userID, code, keepToken)
+	codes, err := a.st.EnableTwoFactor(ctx, userID, code, keepToken, policy)
 	wrong := errors.Is(err, store.ErrWrongCode)
 	a.byCode.End(wrong, login)
 	if wrong {
 		return nil, ErrWrongCode
 	}
 	return codes, err
+}
+
+// DisableTwoFactor requires the current password and second factor to
+// authorize the disable in one store transaction.
+func (a *Authenticator) DisableTwoFactor(ctx context.Context, remote, username, password, code, sessionToken string, policy store.SessionPolicy) error {
+	login := email.NormalizeAddress(username)
+	checkCode := strings.TrimSpace(code) != ""
+	if checkCode && !a.byCode.Begin(login) {
+		return ErrThrottled
+	}
+	var operationErr error
+	_, err := a.attempt(ctx, store.SourceWeb, remote, login, func(login string) (*store.User, error) {
+		u, err := a.check(ctx, func() (*store.User, error) {
+			return a.st.Authenticate(ctx, login, password)
+		})
+		if err != nil {
+			return nil, err
+		}
+		operationErr = a.st.DisableTwoFactorConfirmed(ctx, u.ID, u.PasswordHash, code, sessionToken, policy)
+		switch {
+		case errors.Is(operationErr, store.ErrWrongCode):
+			return nil, ErrWrongCode
+		case errors.Is(operationErr, store.ErrTwoFactorRequired):
+			return nil, ErrTwoFactorRequired
+		default:
+			return u, nil
+		}
+	})
+	if checkCode {
+		a.byCode.End(errors.Is(err, ErrWrongCode), login)
+	}
+	if err != nil {
+		return err
+	}
+	return operationErr
+}
+
+// CreateAppPassword verifies the password under the normal account/IP
+// throttles, then creates the password only if that verified password hash is
+// still current in the insertion transaction.
+func (a *Authenticator) CreateAppPassword(ctx context.Context, remote, username, password, name, sessionToken string, policy store.SessionPolicy) (*store.AppPassword, string, error) {
+	u, err := a.attempt(ctx, store.SourceWeb, remote, username, func(login string) (*store.User, error) {
+		return a.check(ctx, func() (*store.User, error) {
+			return a.st.Authenticate(ctx, login, password)
+		})
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	ap, secret, err := a.st.CreateAppPassword(ctx, u.ID, name, u.PasswordHash, sessionToken, policy)
+	if err != nil {
+		return nil, "", err
+	}
+	return ap, secret, nil
 }
 
 // attempt runs verify within the limits on failures. verify gets the

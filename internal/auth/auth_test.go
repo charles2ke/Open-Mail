@@ -110,7 +110,12 @@ func TestLoginSessionAndEnrollmentRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := a.st.BeginTwoFactor(ctx, u.ID, "setup-session")
+	policy := store.SessionPolicy{Lifetime: time.Hour}
+	setupToken, _, err := a.st.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := a.st.BeginTwoFactor(ctx, u.ID, setupToken, u.PasswordHash, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +139,7 @@ func TestLoginSessionAndEnrollmentRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		_, enableErr = a.st.EnableTwoFactor(ctx, u.ID, code, "setup-session")
+		_, enableErr = a.st.EnableTwoFactor(ctx, u.ID, code, setupToken, policy)
 	}()
 	close(start)
 	wg.Wait()
@@ -159,7 +164,12 @@ func TestEnrollmentConfirmationRateLimitedPerAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := a.st.BeginTwoFactor(ctx, u.ID, "setup-session")
+	policy := store.SessionPolicy{Lifetime: time.Hour}
+	setupToken, _, err := a.st.CreateSession(ctx, u.ID, policy, "192.0.2.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := a.st.BeginTwoFactor(ctx, u.ID, setupToken, u.PasswordHash, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +179,7 @@ func TestEnrollmentConfirmationRateLimitedPerAccount(t *testing.T) {
 	}
 
 	for i := range 10 {
-		_, err := a.EnableTwoFactor(ctx, u.ID, u.Email, "000000x", "setup-session")
+		_, err := a.EnableTwoFactor(ctx, u.ID, u.Email, "000000x", setupToken, policy)
 		if i < 9 && !errors.Is(err, ErrWrongCode) {
 			t.Fatalf("wrong attempt %d: %v", i+1, err)
 		}
@@ -177,7 +187,7 @@ func TestEnrollmentConfirmationRateLimitedPerAccount(t *testing.T) {
 			t.Fatalf("tenth wrong attempt: %v", err)
 		}
 	}
-	if _, err := a.EnableTwoFactor(ctx, u.ID, u.Email, code, "setup-session"); !errors.Is(err, ErrThrottled) {
+	if _, err := a.EnableTwoFactor(ctx, u.ID, u.Email, code, setupToken, policy); !errors.Is(err, ErrThrottled) {
 		t.Fatalf("valid code after account limit: %v", err)
 	}
 }
